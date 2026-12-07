@@ -46,8 +46,6 @@ Requires: `uv` (run it from the dev-standards checkout, like init.py) and the
 repos work).
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import re

@@ -30,8 +30,6 @@ replace that single function with an in-memory fake. Per repo:
    any conflict marker remains, in any file.
 """
 
-from __future__ import annotations
-
 import base64
 import contextlib
 import hashlib

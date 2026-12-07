@@ -30,7 +30,7 @@ init = import_module_from_path("dev_standards_init", REPO_ROOT / "init.py")
 
 # dev-standards' own answers: what its checked-in self-host files are rendered with.
 SELF_HOST_ANSWERS = {
-    "python_version": "3.13",
+    "python_version": "3.14",
     "dev_style": "groups",
     "locked": False,
     "include_tests": True,

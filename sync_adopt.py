@@ -19,8 +19,6 @@ decision 2 in docs/template-sync.md).
    `sync.py --apply` opens the first sync PR.
 """
 
-from __future__ import annotations
-
 import argparse
 import difflib
 import subprocess
