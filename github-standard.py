@@ -27,8 +27,6 @@ Usage:
 Requires: `gh` CLI, authenticated with a token that has the `repo` scope.
 """
 
-from __future__ import annotations
-
 import argparse
 import copy
 import json

@@ -42,8 +42,6 @@ with a token that has the `repo` scope (same preflight as github-standard.py,
 run only when talking to the API).
 """
 
-from __future__ import annotations
-
 import argparse
 import base64
 import json

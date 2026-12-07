@@ -207,7 +207,7 @@ def test_answers_file_points_at_the_remote_and_records_the_answers():
     answers = yaml.safe_load(rendered()[ANSWERS])
     assert answers["_src_path"] == init.TEMPLATE_URL  # not this checkout's local path
     assert answers["_commit"]
-    assert answers["python_version"] == "3.13"
+    assert answers["python_version"] == "3.14"
     assert answers["release"] is True
     assert "install_cmd" not in answers  # computed, never stored
 
