@@ -58,7 +58,7 @@ context has to be read off a real CI run and hand-confirmed (see
 `docs/github-standard.md` § Required checks). Run `./init.py my-repo --checks`
 once CI has gone green at least once; it prints the single `CI` context pinned
 with `integration_id` 15368 (or the per-job contexts plus a hint, if the repo's CI
-lacks the aggregate job) to paste rather than writing it, since the JSON entry is by then a nested structure this
+lacks the aggregate job or the branch tip has no finished `CI` run yet) to paste rather than writing it, since the JSON entry is by then a nested structure this
 script won't touch automatically. You paste it into your local, gitignored
 `github-standard.json` — there is no PR for that step, and `--checks` needs the repo's
 entry to exist already (it refuses an unregistered repo).
