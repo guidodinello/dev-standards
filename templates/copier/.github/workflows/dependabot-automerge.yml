@@ -103,8 +103,13 @@ jobs:
       # Not configured is a legitimate state, so the job stays green — bumps wait for a
       # manual merge, which does deploy. Written to the step summary as well as an
       # annotation, because annotations are easy to miss on a green run.
+      #
+      # Only on a run Dependabot triggered: one triggered by anyone else (e.g. an App
+      # pushing a follow-up commit to the PR) gets Actions secrets, not Dependabot
+      # secrets, so APP_ID is empty there even when the App is configured. Dependabot's
+      # own run on the PR is the one that mints the token and merges.
       - name: Report that auto-merge is not configured
-        if: steps.app-token.outcome == 'skipped'
+        if: steps.app-token.outcome == 'skipped' && github.actor == 'dependabot[bot]'
         run: |
           echo "::notice title=Dependabot auto-merge not configured::AUTOMERGE_APP_ID is unset, so this PR will not auto-merge. Merge it by hand — that does trigger a deploy."
           {
