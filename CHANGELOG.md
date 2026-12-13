@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI template's `setup-uv` steps no longer upload the uv cache on persistent homelab runners (`enable-cache: ${{ !contains(runner.name, 'homelab') }}`, ported from fitted Issue 361): the HP box keeps `~/.cache/uv` on disk and shares it across runners, so the upload compressed and pushed ~900 MB per run (11 of 11 minutes of `Lint Python` on system-one's first run). Ephemeral runners, including self-hosted services like Ubicloud, still cache.
 - CI template's pre-commit `actions/cache` step is skipped on persistent homelab runners (`if: ${{ !contains(runner.name, 'homelab') }}`): `~/.cache/pre-commit` is already on the HP box's disk, and restoring or saving it there cost ~90 s per config change and CPU on a shared box.
 - `init.py --checks` no longer says a repo lacks the aggregate `CI` job when the job exists but the branch tip has no `CI` check-run yet (its run still going, or cancelled before the aggregate job ran); it says so and suggests re-running once CI finishes or using `--branch`
+- Dependabot auto-merge no longer reports "not configured" on a run Dependabot didn't trigger: a follow-up commit pushed to the PR by an App (dev-standards' template sync) starts a run with Actions secrets, not Dependabot secrets, so `AUTOMERGE_APP_ID` read empty there although the App is set up
 
 ## [0.1.0] - YYYY-MM-DD
 
