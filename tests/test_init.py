@@ -175,6 +175,17 @@ def test_checks_snippet_falls_back_with_hint_without_aggregate_job():
     assert hint is not None and "aggregate" in hint
 
 
+def test_checks_snippet_aggregate_job_without_ci_run_says_ci_has_not_finished():
+    """The aggregate job's check-run only appears once every job it needs is done, so a
+    branch tip whose CI is still running (or was cancelled) has none yet."""
+    runs = [{"name": "Lint Python"}, {"name": "Tests (Python)"}]
+    checks, hint = init.checks_snippet(runs, ci())
+    assert checks == [{"context": "Lint Python"}, {"context": "Tests (Python)"}]
+    assert hint is not None
+    assert "No aggregate" not in hint
+    assert "no `CI` check-run" in hint
+
+
 def test_checks_snippet_bare_ci_check_without_aggregate_workflow_is_not_pinned():
     checks, hint = init.checks_snippet([{"name": "CI", "app": {"id": 15368}}], "jobs:\n")
     assert checks == [{"context": "CI"}]

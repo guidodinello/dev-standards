@@ -485,7 +485,16 @@ def checks_snippet(
     entries, hint). Aggregate mode emits the single `CI` context pinned to the app
     that produced it; anything else falls back to one entry per seen context."""
     ci_runs = [c for c in check_runs if c["name"] == "CI"]
-    if has_aggregate_ci_job(workflow_text) and ci_runs:
+    aggregate = has_aggregate_ci_job(workflow_text)
+    if aggregate and not ci_runs:
+        return (
+            [{"context": c} for c in sorted({c["name"] for c in check_runs})],
+            "Aggregate `CI` job found in .github/workflows/ci.yml, but this commit has no "
+            "`CI` check-run: its run is still going or was cancelled before the aggregate "
+            "job ran (it waits on every job it needs). Re-run --checks once CI has finished "
+            "on the branch, or point --branch at one whose tip has a green `CI`.",
+        )
+    if aggregate:
         app_id = (ci_runs[0].get("app") or {}).get("id")
         if app_id == ACTIONS_APP_ID:
             return [{"context": "CI", "integration_id": app_id}], None
