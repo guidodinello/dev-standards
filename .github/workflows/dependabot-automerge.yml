@@ -109,7 +109,8 @@ jobs:
       # secrets, so APP_ID is empty there even when the App is configured. Dependabot's
       # own run on the PR is the one that mints the token and merges.
       - name: Report that auto-merge is not configured
-        if: steps.app-token.outcome == 'skipped' && github.actor == 'dependabot[bot]'
+        # A spoofed actor only hides or shows this notice; the check grants nothing.
+        if: steps.app-token.outcome == 'skipped' && github.actor == 'dependabot[bot]' # zizmor: ignore[bot-conditions]
         run: |
           echo "::notice title=Dependabot auto-merge not configured::AUTOMERGE_APP_ID is unset, so this PR will not auto-merge. Merge it by hand — that does trigger a deploy."
           {
