@@ -32,7 +32,7 @@ repos:
         args: [--py314-plus]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.6
+    rev: v0.17.7
     hooks:
       - id: ruff-format
       - id: ruff
