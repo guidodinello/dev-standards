@@ -474,6 +474,8 @@ def test_automerge_policy():
     assert "if: github.actor" not in text
     assert "permission-contents: write" in text
     assert "permission-pull-requests: write" in text
+    assert "client-id: ${{ env.APP_ID }}" in text
+    assert "app-id:" not in text  # deprecated input (#77)
     merge = text[text.index("- name: Auto-merge patch and minor updates") :].split("run:")[0]
     assert "package-ecosystem != 'github_actions'" in merge
 
