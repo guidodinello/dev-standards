@@ -326,7 +326,7 @@ def main(argv: list[str]) -> int:
 
     with tempfile.TemporaryDirectory(prefix="dev-standards-adopt-") as tmp:
         try:
-            adoption = adopt_repo(org, args.repo, Path(tmp))
+            adoption = adopt_repo(org, args.repo, Path(tmp).resolve())  # as in sync.main
         except subprocess.CalledProcessError as e:
             print(f"[error] {args.repo}: {(e.stderr or str(e)).strip()}")
             return 1

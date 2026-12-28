@@ -7,6 +7,7 @@ same shallow, blobless, no-checkout flags, so the probe, the checkout and
 """
 
 import json
+import shutil
 
 import pytest
 import yaml
@@ -15,6 +16,7 @@ from conftest import (
     CACHE_PIN_B,
     CACHE_PIN_C,
     CI,
+    REPO_ROOT,
     ZIZMOR,
     ZIZMOR_NEXT,
     commit_all,
@@ -22,6 +24,7 @@ from conftest import (
     edit,
     edit_template,
     git,
+    import_module_from_path,
 )
 from copier import run_copy
 
@@ -205,6 +208,20 @@ def test_main_reports_every_repo_and_never_pushes(onboarded, origins, tmp_path, 
     assert config.read_text() == config_before  # config only read
 
 
+def test_main_syncs_when_the_temp_dir_is_behind_a_symlink(
+    onboarded, symlinked_tmp, tmp_path, capsys
+):
+    template, _ = onboarded
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+    config = tmp_path / "github-standard.json"
+    config.write_text(json.dumps({"org": "org", "repos": {"repo": {}}}))
+
+    code = sync.main(["--config", str(config)])
+
+    assert "[clean] repo" in capsys.readouterr().out
+    assert code == 0
+
+
 def _break_answers(origin, key, value):
     path = origin / ".copier-answers.yml"
     text = path.read_text()
@@ -258,6 +275,20 @@ def test_main_rejects_an_unregistered_repo(tmp_path):
     config = tmp_path / "github-standard.json"
     config.write_text(json.dumps({"org": "org", "repos": {"repo": {}}}))
     assert sync.main(["other", "--config", str(config)]) == 1
+
+
+def test_the_default_config_is_the_one_next_to_the_script(tmp_path, capsys):
+    """A copy of sync.py in another directory reads the config beside it. Asking for
+    an unregistered repo makes main() name the config it read and stop before any
+    clone."""
+    script = shutil.copy(REPO_ROOT / "sync.py", tmp_path / "sync.py")
+    config = tmp_path / "github-standard.json"
+    config.write_text(json.dumps({"org": "org", "repos": {"repo": {}}}))
+
+    code = import_module_from_path("sync_copy", script).main(["not-registered"])
+
+    assert capsys.readouterr().err == f"not-registered is not registered in {config}\n"
+    assert code == 1
 
 
 CACHE_COMMENT = (

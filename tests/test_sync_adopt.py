@@ -203,6 +203,18 @@ def test_the_dry_run_reports_and_touches_nothing(legacy, config, capsys):
     assert Path(config_path).read_text() == config_before
 
 
+def test_adopt_works_when_the_temp_dir_is_behind_a_symlink(legacy, symlinked_tmp, config, capsys):
+    template, origin = legacy
+    local_edit(origin)
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+
+    code = sync.main(["adopt", "repo", "--config", config()])
+
+    # A failed preview still exits 0: the status on this line is what tells.
+    assert "first sync after the adopt PR merges: [clean] repo" in capsys.readouterr().out
+    assert code == 0
+
+
 @pytest.mark.usefixtures("onboarded", "template")
 def test_an_onboarded_repo_is_refused(config, capsys):
     assert sync.main(["adopt", "repo", "--config", config()]) == 1
