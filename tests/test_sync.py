@@ -627,7 +627,7 @@ def test_a_stuck_command_is_that_repos_error_and_the_next_repo_syncs(
     code, out = dry_run("repo", "healthy")
 
     assert code == 1
-    (error,) = [line for line in out.splitlines() if line.startswith("[error] repo: ")]
+    (error,) = (line for line in out.splitlines() if line.startswith("[error] repo: "))
     assert command in error
     assert "timed out after" in error
     assert error.endswith("connecting to host")  # what git had said by then
@@ -679,5 +679,5 @@ def test_the_reason_git_or_ssh_gives_reaches_the_error_line(
     code, out = dry_run("repo")
 
     assert code == 1
-    (error,) = [line for line in out.splitlines() if line.startswith("[error] repo: ")]
+    (error,) = (line for line in out.splitlines() if line.startswith("[error] repo: "))
     assert error.endswith("Host key verification failed.")

@@ -186,6 +186,20 @@ run. Preflight checks `gh auth status` and that the active token carries the `re
 scope before writing anything, so an auth problem surfaces once instead of as N
 misleading per-repo 403s.
 
+- **A bad config entry** (no `profile` or `branches`, a misspelled profile, an override
+  of the wrong shape) is that repo's failure too. The entry is resolved before the first
+  API call for the repo, so `--apply` never half-applies one. Every profile it names must
+  exist, including a repo-level one that all its branches override. Keys starting with
+  `_` under `repos` are comments, not repos.
+- **A stuck call** is ended after a limit (`timed_run.py`; 60 s for an API call) and
+  fails that repo. A preflight call that times out stops the run before any write.
+- **A write that times out has an unknown outcome**: it may or may not have reached
+  GitHub, so it is reported as neither applied nor failed, and the rest of that repo is
+  skipped. Nothing is retried. Re-run to check: each pass reads the current state first
+  and writes only what still differs.
+- **A security read that fails** says nothing about the setting. Only a 404 means
+  "disabled"; a 403, a 5xx or a timeout fails the repo and never leads to a write.
+
 ## Dependabot
 
 Three Dependabot templates: `templates/copier/.github/dependabot.yml` (version updates — uv (pyproject.toml + uv.lock), pre-commit

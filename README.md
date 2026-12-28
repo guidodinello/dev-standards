@@ -52,6 +52,10 @@ count: `copier update` never renders it, so a sync neither adds nor changes it).
 dev-standards checkout or a HEAD that isn't on `origin/main` (the answers file would
 record a template commit the remote doesn't have); a dry run only warns. It also warns
 when the checkout is behind the remote. `--render-to` renders whatever is checked out.
+A `gh` or `git` call that gets stuck is ended after 60 s: before the first write it stops
+the run with nothing written, and `--checks` stops the same way instead of guessing. In
+the follow-up checklist, which runs after the writes, it is reported, the rest of the
+checklist still prints, and the exit code is 1.
 
 Required status checks are deliberately **not** part of this — a check
 context has to be read off a real CI run and hand-confirmed (see
@@ -108,8 +112,10 @@ default branch:
 - A sync whose every change is a pin bump (a pre-commit `rev`, a SHA-pinned `uses:`;
   plus `_commit`) gets auto-merge (squash), so it lands once the required checks
   pass. Anything else waits for a human, and a rerun that is no longer pin-only turns
-  auto-merge back off. A repo that refuses auto-merge still gets its PR; the refusal
-  is printed.
+  auto-merge back off. A repo that refuses to turn auto-merge on still gets its PR; the
+  refusal is printed. Turning it off comes before the branch moves, and if that fails
+  the repo fails and its branch and PR stay as they were: otherwise a change nobody
+  reviewed could merge itself.
 - `conflicts` get a draft PR listing the conflicted files. If GitHub refuses the
   draft (draft availability on private repos has depended on the plan), a normal PR
   titled `[conflicts] ...` that says not to merge. Either way CI stays red while a
@@ -132,7 +138,19 @@ default branch:
   `.github/workflows/`) and stops before writing anything if it doesn't, or if the
   scopes can't be read (`gh auth refresh -s workflow`).
 
-Exits 1 if any repo errored or its PR step failed; the other repos still run.
+Exits 1 if any repo errored or its PR step failed; the other repos still run. A `gh` or
+`git` call that gets stuck is ended after a limit (60 s, 300 s for a clone) and is that
+repo's failure. A write that times out may or may not have reached GitHub: it is reported
+as unknown, that repo's later steps don't run, and the next run reads the state again and
+finishes what is missing.
+
+- **Copier's own git calls have no limit.** `copier update` fetches the template from its
+  remote, so a stuck connection there can still hang the run. Ctrl-C stops it.
+- **Clones can't prompt.** They run without a terminal, so a passphrase or an unknown
+  host key is a failure, with git's or ssh's own message on the repo's `[error]` line. Use
+  an agent (ssh-agent, 1Password, a keychain), and connect to the host once by hand.
+- **`_src_path` must be a URL or path git can clone.** `init.py` and `adopt` write the
+  full URL. A hand-written Copier shorthand (`gh:owner/repo`) is that repo's `error`.
 
 To keep a repo out of template sync, give its `github-standard.json` entry a reason:
 `"template_sync": {"skip": "diverged on purpose, see ..."}`. `sync.py` reports it as
