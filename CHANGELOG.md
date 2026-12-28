@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI template's pre-commit `actions/cache` step is skipped on persistent homelab runners (`if: ${{ !contains(runner.name, 'homelab') }}`): `~/.cache/pre-commit` is already on the HP box's disk, and restoring or saving it there cost ~90 s per config change and CPU on a shared box.
 - `init.py --checks` no longer says a repo lacks the aggregate `CI` job when the job exists but the branch tip has no `CI` check-run yet (its run still going, or cancelled before the aggregate job ran); it says so and suggests re-running once CI finishes or using `--branch`
 - Dependabot auto-merge no longer reports "not configured" on a run Dependabot didn't trigger: a follow-up commit pushed to the PR by an App (dev-standards' template sync) starts a run with Actions secrets, not Dependabot secrets, so `AUTOMERGE_APP_ID` read empty there although the App is set up
+- `sync.py` and `sync.py adopt` work on macOS: they resolve their temp dir before handing it to Copier. macOS puts it under `/var`, a symlink to `/private/var`, and Copier failed every sync with `ValueError: ... is not in the subpath of ...`
+- `sync.py` reads the `github-standard.json` next to the script by default, like `init.py` and `github-standard.py`, instead of a hardcoded `~/projects/dev-standards/github-standard.json`
 
 ## [0.1.0] - YYYY-MM-DD
 

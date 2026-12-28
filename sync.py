@@ -71,7 +71,7 @@ except ImportError:
 import sync_pr
 from sync_self_host import ACTION_USES, PRE_COMMIT_REV, apply_pins, extract_pins, sync_pins
 
-DEFAULT_CONFIG = Path.home() / "projects" / "dev-standards" / "github-standard.json"
+DEFAULT_CONFIG = Path(__file__).resolve().parent / "github-standard.json"
 ANSWERS_FILE = ".copier-answers.yml"
 # Shallow and blobless: enough to read the default branch's tree (is there an
 # answers file?) and check it out, without downloading the repo's history.
@@ -630,8 +630,11 @@ def main(argv: list[str] | None = None) -> int:
     actions: dict[str, int] = {}
     apply_failed = 0
     with tempfile.TemporaryDirectory(prefix="dev-standards-sync-") as tmp:
+        # Resolved: on macOS the temp dir is under /var, a symlink to /private/var, and
+        # Copier compares the clone's path with the resolved one git reports.
+        workdir = Path(tmp).resolve()
         for repo, entry in repos.items():
-            result = config_gate(repo, entry) or sync_repo(org, repo, Path(tmp))
+            result = config_gate(repo, entry) or sync_repo(org, repo, workdir)
             results.append(result)
             print(describe(result))
             if result.status in (Status.CLEAN, Status.CONFLICTS):

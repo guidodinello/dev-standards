@@ -71,7 +71,7 @@ from `templates/copier/`. For a non-Python repo `init.py` doesn't cover, see
 ## Syncing template changes
 
 ```bash
-./sync.py                     # dry run: every repo in ~/projects/dev-standards/github-standard.json
+./sync.py                     # dry run: every repo in this checkout's github-standard.json
 ./sync.py my-repo             # dry run: one registered repo
 ./sync.py my-repo --apply     # open (or update) that repo's sync PR
 ./sync.py --apply             # ... for every registered repo

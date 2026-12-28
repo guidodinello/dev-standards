@@ -4,6 +4,7 @@ import importlib.util
 import re
 import shutil
 import subprocess
+import tempfile
 from functools import cache
 from pathlib import Path
 
@@ -53,14 +54,16 @@ def rendered(**overrides: object) -> dict[str, str]:
 def _git_identity(monkeypatch):
     """Copier clones this repo to render it, and commits a dirty working tree into
     that clone; tests also commit in tmp repos. CI has no git identity and no GPG
-    key, while a dev machine may sign every commit. Copier's own commits pass
-    --no-gpg-sign; this covers the identity and our own commits."""
+    key, while a dev machine may sign every commit and tag. Copier's own commits pass
+    --no-gpg-sign; this covers the identity and our own commits and tags."""
     for var in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{var}_NAME", "test")
         monkeypatch.setenv(f"GIT_{var}_EMAIL", "test@example.invalid")
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "commit.gpgsign")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "tag.gpgsign")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "false")
 
 
 # ── scratch template + rendered repos, for `copier update` tests ─────────────
@@ -152,6 +155,18 @@ def origins(monkeypatch):
 
     monkeypatch.setattr(sync, "clone_command", clone_command)
     return repos
+
+
+@pytest.fixture
+def symlinked_tmp(tmp_path, monkeypatch):
+    """The system temp dir reached through a symlink, as on macOS (/var ->
+    /private/var), on any OS. Sets tempfile.tempdir, not TMPDIR: tempfile caches its
+    directory on first use, so the variable could be ignored."""
+    real = tmp_path / "tmp-real"
+    real.mkdir()
+    link = tmp_path / "tmp-link"
+    link.symlink_to(real, target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(link))
 
 
 @pytest.fixture
