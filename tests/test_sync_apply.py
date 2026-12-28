@@ -629,6 +629,28 @@ def test_a_rerun_finishes_a_pr_edit_that_timed_out(onboarded, fake, config, caps
     assert len(fake.writes) == writes_before
 
 
+def test_a_rerun_corrects_the_pr_after_moving_its_branch_timed_out(onboarded, fake, config, capsys):
+    """The PR shows the new content under the old title until then."""
+    template, _ = onboarded
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+    apply(config("repo"), capsys)
+    edit_template(template, CACHE_PIN, CACHE_PIN_C)
+    new_commit = git(template, "rev-parse", "--short", "HEAD")
+    lost = ("PATCH", f"/git/refs/heads/{SYNC_BRANCH} ")
+    fake.time_out_once.add(lost)
+    code, out = apply(config("repo"), capsys)
+    assert_unknown_outcome(code, out, fake, lost)
+    assert not the_pr(fake)["title"].endswith(new_commit)
+    commits_before = len(fake.commits)
+
+    code, _ = apply(config("repo"), capsys)
+
+    assert code == 0
+    assert the_pr(fake)["title"].endswith(new_commit)
+    assert new_commit in the_pr(fake)["body"]
+    assert len(fake.commits) == commits_before
+
+
 def test_a_rerun_finishes_an_undraft_that_timed_out(onboarded, fake, config, capsys):
     template, origin = onboarded
     edit(origin, CI, "--format=github .github", "--format=plain .github", "local edit")
@@ -720,6 +742,23 @@ def test_the_branch_does_not_move_unless_auto_merge_was_turned_off(
     to_repo = [c for c in fake.writes[writes_before:] if "org/healthy" not in f"{c[1]} {c[2]}"]
     assert len(to_repo) == 1  # the attempt itself: no commit, no scratch branch
     assert len(fake.pulls["healthy"]) == 1
+
+
+def test_a_rerun_finishes_after_turning_auto_merge_off_timed_out(
+    auto_merge_left_on, fake, config, capsys
+):
+    fake.time_out_once.add(("POST", "disablePullRequestAutoMerge"))
+    title_before = the_pr(fake)["title"]
+    head_before = fake.refs[("repo", SYNC_BRANCH)]
+    assert apply(config("repo"), capsys)[0] == 1
+
+    code, out = apply(config("repo"), capsys)
+
+    assert code == 0
+    assert "apply: updated PR" in out
+    assert the_pr(fake)["auto_merge"] is None
+    assert the_pr(fake)["title"] != title_before
+    assert fake.refs[("repo", SYNC_BRANCH)] != head_before
 
 
 def test_auto_merge_is_turned_off_even_when_the_branch_is_current(onboarded, fake, config, capsys):
