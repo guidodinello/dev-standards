@@ -82,8 +82,13 @@ def test_a_timeout_returns_even_if_a_process_that_left_the_group_holds_the_pipes
 def test_an_interrupt_ends_the_command_and_what_it_started(tmp_path):
     """Ctrl-C reaches only this process: the command is in a session of its own."""
     child = "sleep 60 & echo $! > pid; kill -INT $PPID; wait"
-    with pytest.raises(KeyboardInterrupt):
-        timed_run.run(["sh", "-c", child], cwd=tmp_path, timeout=30)
+    # A shell starts background jobs with SIGINT ignored, and Python then keeps it so.
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            timed_run.run(["sh", "-c", child], cwd=tmp_path, timeout=30)
+    finally:
+        signal.signal(signal.SIGINT, before)
     assert _dies(int((tmp_path / "pid").read_text()))
 
 

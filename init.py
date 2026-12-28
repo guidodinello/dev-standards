@@ -62,6 +62,8 @@ except ImportError:
         "(its shebang is `uv run`) or `uv run ./init.py`."
     )
 
+import timed_run
+
 GREEN = "\033[1;32m"
 YELLOW = "\033[1;33m"
 RED = "\033[1;31m"
@@ -92,13 +94,16 @@ def log_err(msg: str) -> None:
 
 def _run_gh(args: list[str]) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
+        return timed_run.run(["gh", *args], timeout=timed_run.API_TIMEOUT)
     except FileNotFoundError:
         log_err("`gh` CLI not found on PATH. Install it and authenticate before running init.py.")
         sys.exit(1)
 
 
 def gh_get(path: str, *, paginate: bool = False) -> dict | list | None:
+    """The parsed answer, or None when the call fails. A timeout raises
+    (subprocess.TimeoutExpired): callers read None as an answer (no rulesets, CI never
+    ran), and a stuck call isn't one."""
     cmd = ["api", path] + (["--paginate"] if paginate else [])
     proc = _run_gh(cmd)
     if proc.returncode != 0:
@@ -273,7 +278,7 @@ def skip_if_exists_patterns() -> list[str]:
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=False)
+    return timed_run.run(["git", *args], cwd=repo, timeout=timed_run.GIT_TIMEOUT)
 
 
 def check_template_checkout(repo: Path, *, apply: bool) -> None:
@@ -429,9 +434,7 @@ def preflight_ruleset(org: str, repo: str, branch: str) -> None:
 # ── follow-up checklist ──────────────────────────────────────────────────
 
 
-def print_checklist(org: str, repo: str, *, docs_present: bool) -> None:
-    log_info("Follow-up checklist:")
-    secrets = gh_get(f"repos/{org}/{repo}/dependabot/secrets")
+def _report_missing_secrets(secrets: dict | list | None) -> None:
     names = {s["name"] for s in secrets.get("secrets", [])} if isinstance(secrets, dict) else set()
     missing = {"AUTOMERGE_APP_ID", "AUTOMERGE_APP_PRIVATE_KEY"} - names
     if missing:
@@ -440,6 +443,20 @@ def print_checklist(org: str, repo: str, *, docs_present: bool) -> None:
             "automerge.yml degrades to a green 'not configured' summary and PRs "
             "wait for manual merge. See docs/github-standard.md § Dependabot to set up the App."
         )
+
+
+def print_checklist(org: str, repo: str, *, docs_present: bool) -> bool:
+    """Returns whether reading the Dependabot secrets timed out. It runs after the
+    writes, so that is reported here and the rest of the checklist still prints."""
+    log_info("Follow-up checklist:")
+    try:
+        secrets = gh_get(f"repos/{org}/{repo}/dependabot/secrets")
+    except subprocess.TimeoutExpired as e:
+        log_warn(f"  - Couldn't read the Dependabot secrets: {e}. Check them by hand.")
+        timed_out = True
+    else:
+        timed_out = False
+        _report_missing_secrets(secrets)
     log_warn(
         "  - Confirm ruff, pytest and pre-commit are real dev dependencies, "
         "not just pre-commit hook envs or a global install"
@@ -455,6 +472,7 @@ def print_checklist(org: str, repo: str, *, docs_present: bool) -> None:
         )
     log_warn("  - Run `pre-commit install` in the repo.")
     log_warn(f"  - Once CI has gone green once: ./init.py {repo} --checks")
+    return timed_out
 
 
 # ── checks mode (phase 2) ────────────────────────────────────────────────
@@ -571,6 +589,22 @@ def run_checks_mode(org: str, repo: str, branch: str) -> int:
 # ── bootstrap mode (phase 1) ─────────────────────────────────────────────
 
 
+def apply_github_standard(repo: str) -> int:
+    """Run `github-standard.py <repo> --apply`; returns its exit code. No time limit on
+    purpose: each gh call inside it has its own, and the first one that times out ends
+    the run for this repo. A limit out here could kill it in the middle of a write and
+    lose its report that the write's outcome is unknown."""
+    return subprocess.run(
+        ["./github-standard.py", repo, "--apply"], cwd=REPO_ROOT, check=False
+    ).returncode
+
+
+def stopped_by_timeout(error: subprocess.TimeoutExpired) -> int:
+    """For a call that timed out before the first write. Returns the exit code."""
+    log_err(f"{error}. Stopping: nothing was written.")
+    return 1
+
+
 def run_bootstrap_mode(args: argparse.Namespace) -> int:
     repo_root = args.path or (Path.home() / "projects" / args.repo)
     if not repo_root.is_dir():
@@ -618,13 +652,16 @@ def run_bootstrap_mode(args: argparse.Namespace) -> int:
         log_info(f"Rendered to {out_root} — no JSON entry, no delegate, no API writes.")
         return 0
 
-    check_template_checkout(REPO_ROOT, apply=args.apply)
-    preflight_gh_auth()
+    try:
+        check_template_checkout(REPO_ROOT, apply=args.apply)
+        preflight_gh_auth()
 
-    config = json.loads(CONFIG_PATH.read_text())
-    org: str = config["org"]
-    branch = args.branch or get_default_branch(org, args.repo)
-    preflight_ruleset(org, args.repo, branch)
+        config = json.loads(CONFIG_PATH.read_text())
+        org: str = config["org"]
+        branch = args.branch or get_default_branch(org, args.repo)
+        preflight_ruleset(org, args.repo, branch)
+    except subprocess.TimeoutExpired as e:
+        return stopped_by_timeout(e)
 
     files = render(repo_root, {**answers, "branch": branch})
     write_all(files, repo_root, apply=args.apply, force=args.force)
@@ -636,15 +673,12 @@ def run_bootstrap_mode(args: argparse.Namespace) -> int:
             f"Dry run — re-run with --apply to write, then: "
             f"./github-standard.py {args.repo} --apply"
         )
-        print_checklist(org, args.repo, docs_present=docs_present)
-        return 0
+        return 1 if print_checklist(org, args.repo, docs_present=docs_present) else 0
 
     log_info(f"Delegating to github-standard.py for {args.repo} (settings/security/ruleset)...")
-    proc = subprocess.run(
-        ["./github-standard.py", args.repo, "--apply"], cwd=REPO_ROOT, check=False
-    )
-    print_checklist(org, args.repo, docs_present=docs_present)
-    return proc.returncode
+    delegate_code = apply_github_standard(args.repo)
+    checklist_timed_out = print_checklist(org, args.repo, docs_present=docs_present)
+    return delegate_code or (1 if checklist_timed_out else 0)
 
 
 def main() -> int:
@@ -705,9 +739,12 @@ def main() -> int:
     if args.checks:
         config = json.loads(CONFIG_PATH.read_text())
         org = config["org"]
-        preflight_gh_auth()
-        branch = args.branch or get_default_branch(org, args.repo)
-        return run_checks_mode(org, args.repo, branch)
+        try:
+            preflight_gh_auth()
+            branch = args.branch or get_default_branch(org, args.repo)
+            return run_checks_mode(org, args.repo, branch)
+        except subprocess.TimeoutExpired as e:  # this mode only reads
+            return stopped_by_timeout(e)
 
     return run_bootstrap_mode(args)
 

@@ -1,9 +1,13 @@
+import json
 import re
+import shlex
 import subprocess
 
 import pytest
 import yaml
-from conftest import REPO_ROOT, import_module_from_path, rendered
+from conftest import REPO_ROOT, import_module_from_path, rendered, time_out
+
+import timed_run
 
 init = import_module_from_path("dev_standards_init", REPO_ROOT / "init.py")
 
@@ -486,3 +490,136 @@ def test_release_flag_parses(monkeypatch):
     monkeypatch.setattr(init, "run_bootstrap_mode", lambda a: seen.setdefault("r", a.release) or 0)
     init.main()
     assert seen["r"] is True
+
+
+# ── a stuck gh or git call ────────────────────────────────────────────────────
+
+
+class FakeCommands:
+    """Every git and gh command init.py runs, answered as for a clean, up-to-date
+    checkout and a repo whose one ruleset targets another branch. A command whose text
+    is exactly `stuck` times out."""
+
+    def __init__(self) -> None:
+        self.stuck = ""
+        self.answers: dict[str, object] = {
+            "gh api repos/o/x": {"default_branch": "main"},
+            "gh api repos/o/x/rulesets": [{"name": "legacy", "id": 1}],
+            "gh api repos/o/x/rulesets/1": {},
+            "gh api repos/o/x/dependabot/secrets": {"secrets": []},
+            "gh api repos/o/x/commits/main/check-runs --paginate": {
+                "check_runs": [{"name": "Lint"}]
+            },
+        }
+
+    def __call__(self, cmd, *, timeout, **_):
+        text = shlex.join(cmd)
+        if text == self.stuck:
+            time_out(cmd, timeout=timeout)
+        answer = self.answers.get(text)
+        return subprocess.CompletedProcess(cmd, 0, "" if answer is None else json.dumps(answer), "")
+
+
+@pytest.fixture
+def commands(tmp_path, monkeypatch):
+    fake = FakeCommands()
+    monkeypatch.setattr(timed_run, "run", fake)
+    return fake
+
+
+@pytest.fixture
+def scratch_repo(tmp_path, monkeypatch):
+    """(files it has now, what github-standard.json says, run init.py on it,
+    github-standard.py's stubbed exit codes)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.13"\n')
+    config = tmp_path / "github-standard.json"
+    config.write_text('{"org": "o", "repos": {\n}}\n')
+    monkeypatch.setattr(init, "CONFIG_PATH", config)
+    delegated: list[str] = []
+    monkeypatch.setattr(init, "apply_github_standard", lambda repo: delegated.append(repo) or 0)
+
+    def run(*flags: str) -> int:
+        monkeypatch.setattr("sys.argv", ["init.py", "x", "--path", str(repo), *flags])
+        return init.main()
+
+    return repo, config, delegated, run
+
+
+@pytest.mark.parametrize(
+    "stuck",
+    [
+        "git status --porcelain",  # empty output would read as a clean checkout
+        "git merge-base --is-ancestor HEAD origin/main",
+        "git ls-remote origin refs/heads/main",
+        "gh auth status",
+        "gh api repos/o/x",  # would assume `main`
+        "gh api repos/o/x/rulesets",  # would skip the duplicate-ruleset guard
+        "gh api repos/o/x/rulesets/1",
+    ],
+)
+def test_a_stuck_preflight_call_stops_before_anything_is_written(
+    commands, scratch_repo, capsys, stuck
+):
+    repo, config, delegated, run = scratch_repo
+    commands.stuck = stuck
+
+    assert run("--apply") == 1
+
+    out = capsys.readouterr().out
+    assert f"`{stuck}` timed out after 60s" in out
+    assert "nothing was written" in out
+    assert [p.name for p in repo.iterdir()] == ["pyproject.toml"]
+    assert config.read_text() == '{"org": "o", "repos": {\n}}\n'
+    assert delegated == []
+
+
+@pytest.mark.parametrize("delegate_code", [0, 1])
+def test_a_stuck_checklist_read_keeps_the_bootstrap_and_the_rest_of_the_checklist(
+    commands, scratch_repo, monkeypatch, capsys, delegate_code
+):
+    repo, config, _, run = scratch_repo
+    monkeypatch.setattr(init, "apply_github_standard", lambda repo: delegate_code)
+    commands.stuck = "gh api repos/o/x/dependabot/secrets"
+
+    assert run("--apply") == 1
+
+    assert (repo / CI).is_file()
+    assert '"x":' in config.read_text()
+    out = capsys.readouterr().out
+    assert "Couldn't read the Dependabot secrets" in out
+    assert "secrets not set" not in out  # it doesn't know
+    assert "Run `pre-commit install`" in out
+    assert "nothing was written" not in out
+
+
+def test_a_bootstrap_with_no_stuck_call_succeeds(commands, scratch_repo):
+    _, _, delegated, run = scratch_repo
+    assert run("--apply") == 0
+    assert delegated == ["x"]
+
+
+@pytest.mark.parametrize(
+    "stuck",
+    [
+        "gh auth status",
+        "gh api repos/o/x",
+        "gh api repos/o/x/commits/main/check-runs --paginate",  # not "has CI ever run?"
+        # not "no aggregate job"
+        "gh api 'repos/o/x/contents/.github/workflows/ci.yml?ref=main'",
+    ],
+)
+def test_checks_mode_stops_on_a_stuck_call_instead_of_answering(
+    commands, scratch_repo, capsys, stuck
+):
+    _, config, _, run = scratch_repo
+    config.write_text('{"org": "o", "repos": {"x": {}}}')
+    commands.stuck = stuck
+
+    assert run("--checks") == 1
+
+    out = capsys.readouterr().out
+    assert "timed out after 60s" in out
+    assert "aggregate" not in out
+    assert "ever run" not in out
