@@ -611,7 +611,7 @@ def dry_run(tmp_path, capsys):
     "command",
     [
         pytest.param("--filter=blob:none", id="repo-clone"),
-        pytest.param("git cat-file -e", id="answers-file-probe"),  # not "not onboarded"
+        pytest.param("git ls-tree", id="answers-file-probe"),  # not "not onboarded"
         pytest.param("git checkout", id="checkout"),
         pytest.param(TEMPLATE_CLONE, id="template-clone"),  # not "no missing files"
         pytest.param("git show HEAD:", id="pin-only-check"),  # not "beyond pins"
@@ -669,7 +669,19 @@ def test_what_a_killed_template_clone_left_behind_is_never_used(
     assert "[clean] healthy" in out
 
 
-@pytest.mark.parametrize("command", ["--filter=blob:none", TEMPLATE_CLONE])
+def test_a_failed_answers_file_probe_is_not_read_as_not_onboarded(
+    onboarded, healthy, on_command, dry_run
+):
+    on_command("HEAD", fail_with("fatal: not a tree object\n"))  # the first git call on the clone
+
+    code, out = dry_run("repo", "healthy")
+
+    assert code == 1
+    assert "[error] repo: fatal: not a tree object" in out
+    assert "[unchanged] healthy" in out
+
+
+@pytest.mark.parametrize("command", ["--filter=blob:none", "git checkout", TEMPLATE_CLONE])
 def test_the_reason_git_or_ssh_gives_reaches_the_error_line(
     onboarded, on_command, dry_run, command
 ):

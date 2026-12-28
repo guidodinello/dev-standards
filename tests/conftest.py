@@ -167,8 +167,12 @@ def time_out(cmd, *, timeout, **_):
 
 
 def fail_with(stderr: str):
-    def fail(cmd, **_):
-        raise subprocess.CalledProcessError(128, cmd, "", stderr)
+    """Fails as timed_run.run does: raises only for a caller that passed `check`."""
+
+    def fail(cmd, *, check=False, **_):
+        if check:
+            raise subprocess.CalledProcessError(128, cmd, "", stderr)
+        return subprocess.CompletedProcess(cmd, 128, "", stderr)
 
     return fail
 

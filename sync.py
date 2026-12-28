@@ -379,13 +379,9 @@ def clone(org: str, repo: str, dest: Path) -> bool:
     """Clone `repo`'s default branch into `dest`, not checked out yet (a repo that
     isn't onboarded needs no blobs). Returns whether it has a .copier-answers.yml."""
     _run(clone_command(org, repo, dest), timeout=timed_run.CLONE_TIMEOUT)
-    # A blobless clone: this downloads the file, and checkout() below the rest.
-    probe = timed_run.run(
-        ["git", "cat-file", "-e", f"HEAD:{ANSWERS_FILE}"],
-        cwd=dest,
-        timeout=timed_run.CLONE_TIMEOUT,
-    )
-    return probe.returncode == 0
+    # Reads the tree, which a blobless clone has: nothing is downloaded until checkout().
+    # Prints nothing for a missing file; a git failure raises, so it can't pass for one.
+    return bool(_run(["git", "ls-tree", "HEAD", "--", ANSWERS_FILE], cwd=dest))
 
 
 def checkout(dest: Path) -> None:
