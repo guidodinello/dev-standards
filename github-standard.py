@@ -34,6 +34,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import timed_run
+
+CONFIG_PATH = Path(__file__).resolve().parent / "github-standard.json"
+
 GREEN = "\033[1;32m"
 YELLOW = "\033[1;33m"
 RED = "\033[1;31m"
@@ -56,21 +60,28 @@ class GhApiError(RuntimeError):
     pass
 
 
+class EntryError(ValueError):
+    """A repo's github-standard.json entry can't be resolved to an intended config."""
+
+
 def gh_api(
     path: str,
     method: str = "GET",
     body: dict | None = None,
     allow_404: bool = False,
 ) -> dict | list | None:
-    """Call `gh api`. Raises GhApiError on failure unless allow_404 and the
-    failure is a 404 (used for the vulnerability-alerts / security-fixes
-    on-off endpoints, where 404 means "currently disabled")."""
+    """Call `gh api`. Raises GhApiError on failure, a timeout included, unless
+    allow_404 and the failure is a 404 (used for the vulnerability-alerts /
+    security-fixes on-off endpoints, where 404 means "currently disabled")."""
     cmd = ["gh", "api", "-X", method, path]
     input_data = None
     if body is not None:
         cmd += ["--input", "-"]
         input_data = json.dumps(body)
-    proc = subprocess.run(cmd, input=input_data, capture_output=True, text=True)
+    try:
+        proc = timed_run.run(cmd, input=input_data, timeout=timed_run.API_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        raise GhApiError(timed_run.timeout_message(method, path)) from e
     if proc.returncode != 0:
         if allow_404 and "HTTP 404" in proc.stderr:
             return None
@@ -93,11 +104,15 @@ def gh_api_list(path: str) -> list:
 
 
 def preflight() -> None:
-    proc = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
+    try:
+        proc = timed_run.run(["gh", "auth", "status"], timeout=timed_run.API_TIMEOUT)
+        scopes_proc = timed_run.run(["gh", "api", "-i", "/"], timeout=timed_run.API_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        log_err(f"{e}. Aborting before any writes.")
+        sys.exit(1)
     if proc.returncode != 0:
         log_err("gh auth status failed — not logged in. Aborting before any writes.")
         sys.exit(1)
-    scopes_proc = subprocess.run(["gh", "api", "-i", "/"], capture_output=True, text=True)
     scopes_line = next(
         (
             line
@@ -174,6 +189,45 @@ def build_ruleset(defaults_ruleset: dict, branch: str, branch_cfg: dict) -> dict
         "conditions": {"ref_name": {"include": [f"refs/heads/{branch}"], "exclude": []}},
         "rules": rules,
     }
+
+
+def intended_rulesets(defaults: dict, profiles: dict, repo_cfg: dict) -> dict[str, dict]:
+    """Branch -> the ruleset it should have, for a repo on the `ruleset` tier."""
+    branches = repo_cfg.get("branches") or {"main": {}}
+    return {
+        branch: build_ruleset(
+            defaults["ruleset"], branch, resolve_branch_cfg(profiles, repo_cfg, branch_cfg)
+        )
+        for branch, branch_cfg in branches.items()
+    }
+
+
+def check_entry(defaults: dict, profiles: dict, repo_cfg: object) -> None:
+    """Raises EntryError when a repo's entry can't be resolved. Called before the
+    first API call for that repo, so a bad entry is never half-applied. It resolves
+    the entry with the code the passes use and drops the result: there is no second
+    description of the schema to keep in step."""
+    if not isinstance(repo_cfg, dict):
+        raise EntryError(f"must be an object, got {type(repo_cfg).__name__}")
+    if repo_cfg.get("profile") is None and "branches" not in repo_cfg:
+        raise EntryError("needs 'profile' or 'branches'")
+    try:
+        branch_cfgs = (repo_cfg.get("branches") or {}).values()
+        # The repo's own profile counts even when every branch names another one.
+        for cfg in (repo_cfg, *branch_cfgs):
+            name = cfg.get("profile")
+            if name is not None and name not in profiles:
+                known = ", ".join(key for key in profiles if not key.startswith("_"))
+                raise EntryError(f"unknown profile {name!r} (known: {known})")
+        deep_merge(defaults["settings"], repo_cfg.get("settings_overrides", {}))
+        deep_merge(defaults["actions"], repo_cfg.get("actions_overrides", {}))
+        if get_repo_tier(profiles, repo_cfg) == "ruleset":
+            for ruleset in intended_rulesets(defaults, profiles, repo_cfg).values():
+                normalize(ruleset)
+    except EntryError:
+        raise
+    except Exception as e:  # whatever shape the resolving code trips over
+        raise EntryError(f"can't be resolved: {type(e).__name__}: {e}") from e
 
 
 def ruleset_diff(intended: dict, current: dict) -> list[str]:
@@ -284,29 +338,20 @@ def sync_security(org: str, repo: str, defaults: dict, apply: bool) -> bool:
     repo_obj = gh_api_obj(f"repos/{org}/{repo}")
     is_public = not repo_obj.get("private", True)
 
-    # vulnerability alerts: 204 = enabled, 404 = disabled
-    va_on = (
-        subprocess.run(
-            ["gh", "api", f"repos/{org}/{repo}/vulnerability-alerts"],
-            capture_output=True,
-        ).returncode
-        == 0
-    )
+    # vulnerability alerts: 204 = enabled, 404 = disabled. Any other failure raises:
+    # it says nothing about the setting, so it must not lead to a write.
+    va_on = gh_api(f"repos/{org}/{repo}/vulnerability-alerts", allow_404=True) is not None
     if sec["vulnerability_alerts"] and not va_on:
         changed = True
         log_warn(f"{repo} security — vulnerability alerts disabled, want enabled")
         if apply:
             gh_api(f"repos/{org}/{repo}/vulnerability-alerts", method="PUT")
 
-    # unlike vulnerability-alerts, this endpoint always returns 200 with a JSON
-    # body ({"enabled": bool, "paused": bool}) — never 204/404 — so the on/off
-    # state must come from the body, not the exit code.
-    asf_proc = subprocess.run(
-        ["gh", "api", f"repos/{org}/{repo}/automated-security-fixes"],
-        capture_output=True,
-        text=True,
-    )
-    asf_on = asf_proc.returncode == 0 and json.loads(asf_proc.stdout or "{}").get("enabled", False)
+    # unlike vulnerability-alerts, this endpoint returns 200 with a JSON body
+    # ({"enabled": bool, "paused": bool}) when it is off too, so the on/off state
+    # must come from the body. A 404 also means disabled.
+    asf = gh_api(f"repos/{org}/{repo}/automated-security-fixes", allow_404=True)
+    asf_on = isinstance(asf, dict) and asf.get("enabled", False)
     if sec["automated_security_fixes"] and not asf_on:
         changed = True
         log_warn(f"{repo} security — automated security fixes disabled, want enabled")
@@ -420,13 +465,11 @@ def sync_ruleset(
     org: str, repo: str, defaults: dict, profiles: dict, repo_cfg: dict, apply: bool
 ) -> bool:
     changed = False
-    branches = repo_cfg.get("branches") or {"main": {}}
+    rulesets = intended_rulesets(defaults, profiles, repo_cfg)
     existing = gh_api_list(f"repos/{org}/{repo}/rulesets")
     existing_by_name = {r["name"]: r for r in existing}
 
-    for branch, raw_branch_cfg in branches.items():
-        branch_cfg = resolve_branch_cfg(profiles, repo_cfg, raw_branch_cfg)
-        intended = build_ruleset(defaults["ruleset"], branch, branch_cfg)
+    for branch, intended in rulesets.items():
         intended_norm = normalize(intended)
 
         if branch not in existing_by_name:
@@ -456,7 +499,7 @@ def sync_ruleset(
 
     # Report legacy-named rulesets this config doesn't manage. Never
     # auto-rename — a rename is a one-time manual step (see docs).
-    managed = set(branches.keys())
+    managed = set(rulesets)
     for name in existing_by_name:
         if name not in managed:
             log_warn(
@@ -481,16 +524,16 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    config_path = Path(__file__).parent / "github-standard.json"
-    config = json.loads(config_path.read_text())
+    config = json.loads(CONFIG_PATH.read_text())
     org = config["org"]
     defaults = config["defaults"]
     profiles = config["profiles"]
-    repos = config["repos"]
+    # `_comment` keys aren't repos (sync.load_repos drops them too).
+    repos = {name: cfg for name, cfg in config["repos"].items() if not name.startswith("_")}
 
     if args.repo:
         if args.repo not in repos:
-            log_err(f"'{args.repo}' is not in {config_path.name} — nothing to do.")
+            log_err(f"'{args.repo}' is not in {CONFIG_PATH.name} — nothing to do.")
             return 1
         repos = {args.repo: repos[args.repo]}
 
@@ -507,6 +550,7 @@ def main() -> int:
     any_failed = False
     for repo, repo_cfg in repos.items():
         try:
+            check_entry(defaults, profiles, repo_cfg)
             c1 = sync_settings(org, repo, defaults, repo_cfg, args.apply)
             c2 = sync_security(org, repo, defaults, args.apply)
             c3 = False
@@ -516,21 +560,27 @@ def main() -> int:
             c5 = sync_fork_pr_approval(org, repo, defaults, repo_cfg, args.apply)
             if c1 or c2 or c3 or c4 or c5:
                 any_changed = True
+        except EntryError as e:
+            any_failed = True
+            log_warn(f"{repo} — bad entry in {CONFIG_PATH.name}: {e}. Skipping this repo")
         except GhApiError as e:
             any_failed = True
             log_warn(f"{repo} — {e}, skipping rest of this repo")
-            continue
+        # The per-repo boundary, as in sync.sync_repo: one repo's failure must not stop
+        # the others. Ctrl-C isn't an Exception, so it still stops the run.
+        except Exception as e:
+            any_failed = True
+            log_warn(f"{repo} — {type(e).__name__}: {e}, skipping rest of this repo")
 
+    if any_changed and not args.apply:
+        log_info("Re-run with --apply to write these changes.")
+    if any_failed:
+        log_warn("One or more repos failed — see warnings above.")
+        return 1
     if not any_changed:
         log_info("Everything already in sync.")
     elif args.apply:
         log_info("Done.")
-    else:
-        log_info("Re-run with --apply to write these changes.")
-
-    if any_failed:
-        log_warn("One or more repos failed — see warnings above.")
-        return 1
     return 0
 
 

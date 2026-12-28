@@ -1,6 +1,10 @@
 import json
+import subprocess
 
+import pytest
 from conftest import REPO_ROOT, import_module_from_path
+
+import timed_run
 
 gh = import_module_from_path("github_standard", REPO_ROOT / "github-standard.py")
 
@@ -300,3 +304,218 @@ def test_example_config_requires_approval_for_all_external_contributors():
     example = json.loads((REPO_ROOT / "github-standard.example.json").read_text())
     actions = example["defaults"]["actions"]
     assert actions["fork_pr_contributor_approval"] == "all_external_contributors"
+
+
+# ── main(): one bad repo or one stuck call doesn't end the run ────────────────
+
+
+class FakeGh:
+    """The `gh` command: private repos already on the baseline, except for what a test
+    puts in `answers`, as (method, path) -> response body, HTTP error status or
+    TIMEOUT."""
+
+    TIMEOUT = "timeout"
+
+    def __init__(self) -> None:
+        self.answers: dict[tuple[str, str], object] = {}
+        self.calls: list[tuple[str, str]] = []
+
+    @property
+    def writes(self) -> list[tuple[str, str]]:
+        return [call for call in self.calls if call[0] != "GET"]
+
+    def touched(self, repo: str) -> bool:
+        return any(f"/{repo}" in path for _, path in self.calls)
+
+    def __call__(self, cmd, *, timeout, input=None):
+        if cmd[1:] == ["auth", "status"] or cmd[2] == "-i":
+            call = ("GET", " ".join(cmd[1:]))
+            default = "X-Oauth-Scopes: repo, workflow"
+        else:
+            _gh, _api, _x, method, path, *_ = cmd
+            call = (method, path)
+            default = json.dumps(self._baseline(method, path))
+            self.calls.append(call)
+        answer = self.answers.get(call)
+        if answer == self.TIMEOUT:
+            raise timed_run.CommandTimeout(cmd, timeout, stderr="")
+        if isinstance(answer, int):
+            return subprocess.CompletedProcess(cmd, 1, "", f"gh: refused (HTTP {answer})")
+        return subprocess.CompletedProcess(
+            cmd, 0, default if answer is None else json.dumps(answer), ""
+        )
+
+    def _baseline(self, method: str, path: str) -> object:
+        if path.endswith("/automated-security-fixes"):
+            return {"enabled": True}
+        if path.endswith("/rulesets"):
+            return []
+        return {"private": True, "allow_auto_merge": True}
+
+
+CONFIG = {
+    "org": "o",
+    "defaults": {
+        "settings": {"allow_auto_merge": True},
+        "security": {
+            "vulnerability_alerts": True,
+            "automated_security_fixes": True,
+            "secret_scanning": "public-only",
+        },
+        "actions": {"fork_pr_contributor_approval": "all_external_contributors"},
+        "ruleset": {"target": "branch", "enforcement": "active", "bypass_actors": [], "rules": []},
+    },
+    "profiles": {"_comment": "x", "hobby": {"tier": "settings"}, "baseline": {"tier": "ruleset"}},
+}
+VULNERABILITY_ALERTS = "repos/o/first/vulnerability-alerts"
+SECURITY_FIXES = "repos/o/first/automated-security-fixes"
+
+
+@pytest.fixture
+def fake_gh(monkeypatch):
+    fake = FakeGh()
+    monkeypatch.setattr(timed_run, "run", fake)
+    return fake
+
+
+@pytest.fixture
+def audit(fake_gh, tmp_path, monkeypatch, capsys):
+    """Runs main() over `first` (the entry given) and `second` (a good one)."""
+
+    def run(*flags: str, first: object = None, **extra: object) -> tuple[int, str]:
+        first = {"profile": "hobby"} if first is None else first
+        repos = {"first": first, "second": {"profile": "hobby"}, **extra}
+        config = tmp_path / "github-standard.json"
+        config.write_text(json.dumps({**CONFIG, "repos": repos}))
+        monkeypatch.setattr(gh, "CONFIG_PATH", config)
+        monkeypatch.setattr("sys.argv", ["github-standard.py", *flags])
+        return gh.main(), capsys.readouterr().out
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("entry", "problem"),
+    [
+        pytest.param({}, "needs 'profile' or 'branches'", id="no-profile"),
+        pytest.param(
+            {"profile": "hoby"},
+            "unknown profile 'hoby' (known: hobby, baseline)",
+            id="misspelled-profile",
+        ),
+        pytest.param(
+            {"branches": {"main": {"profile": "bselin"}}},
+            "unknown profile 'bselin'",
+            id="misspelled-branch-profile",
+        ),
+        pytest.param(
+            {"profile": "hoby", "branches": {"main": {"profile": "baseline"}}},
+            "unknown profile 'hoby'",
+            id="misspelled-repo-profile-its-branch-overrides",
+        ),
+        pytest.param(["hobby"], "must be an object, got list", id="not-an-object"),
+        pytest.param(
+            {"profile": "hobby", "settings_overrides": ["x"]},
+            "can't be resolved: AttributeError",
+            id="malformed-override",
+        ),
+        pytest.param(
+            {
+                "branches": {
+                    "main": {
+                        "extra_rules": [
+                            {
+                                "type": "required_status_checks",
+                                "parameters": {"required_status_checks": [{"contxt": "CI"}]},
+                            }
+                        ]
+                    }
+                }
+            },
+            "can't be resolved: KeyError: 'context'",
+            id="check-without-a-context",
+        ),
+    ],
+)
+def test_a_bad_entry_is_reported_untouched_and_the_next_repo_is_audited(
+    audit, fake_gh, entry, problem
+):
+    code, out = audit("--apply", first=entry)
+
+    assert code == 1
+    assert f"first — bad entry in github-standard.json: {problem}" in out
+    assert not fake_gh.touched("first")
+    assert "second settings — up to date" in out
+
+
+def test_a_comment_among_the_repos_is_not_a_repo(audit):
+    code, out = audit(_comment="why these repos")
+    assert code == 0
+    assert "Dry run over 2 repo(s)" in out
+
+
+def test_a_timed_out_write_has_an_unknown_outcome_and_ends_that_repo(audit, fake_gh):
+    fake_gh.answers["GET", "repos/o/first"] = {"private": True, "allow_auto_merge": False}
+    fake_gh.answers["PATCH", "repos/o/first"] = FakeGh.TIMEOUT
+
+    code, out = audit("--apply")
+
+    assert code == 1
+    assert "first — PATCH repos/o/first timed out after 60s; the outcome is unknown" in out
+    assert "first settings — applied" not in out
+    assert not [path for _, path in fake_gh.calls if path == VULNERABILITY_ALERTS]
+    assert "second settings — up to date" in out
+    assert "already in sync" not in out
+    assert "Done." not in out
+
+
+@pytest.mark.parametrize("path", [VULNERABILITY_ALERTS, SECURITY_FIXES])
+@pytest.mark.parametrize("answer", [FakeGh.TIMEOUT, 403, 502])
+def test_a_security_read_that_fails_is_not_read_as_disabled(audit, fake_gh, path, answer):
+    fake_gh.answers["GET", path] = answer
+
+    code, out = audit("--apply")
+
+    assert code == 1
+    assert f"first — GET {path}" in out
+    assert "disabled, want enabled" not in out
+    assert fake_gh.writes == []
+    assert "second security — up to date" in out
+
+
+@pytest.mark.parametrize(
+    ("path", "answer"),
+    [(VULNERABILITY_ALERTS, 404), (SECURITY_FIXES, 404), (SECURITY_FIXES, {"enabled": False})],
+)
+def test_a_disabled_security_feature_is_turned_on(audit, fake_gh, path, answer):
+    fake_gh.answers["GET", path] = answer
+
+    code, out = audit("--apply")
+
+    assert code == 0
+    assert fake_gh.writes == [("PUT", path)]
+    assert "first security — applied" in out
+
+
+@pytest.mark.parametrize("call", ["auth status", "api -i /"])
+def test_a_preflight_timeout_stops_before_any_repo(audit, fake_gh, capsys, call):
+    fake_gh.answers["GET", call] = FakeGh.TIMEOUT
+
+    with pytest.raises(SystemExit) as e:
+        audit("--apply")
+
+    assert e.value.code == 1
+    assert (
+        f"`gh {call}` timed out after 60s. Aborting before any writes." in capsys.readouterr().out
+    )
+    assert fake_gh.calls == []
+
+
+def test_an_unexpected_error_is_that_repos_failure(audit, fake_gh):
+    fake_gh.answers["GET", "repos/o/first"] = ["not", "an", "object"]
+
+    code, out = audit()
+
+    assert code == 1
+    assert "first — AssertionError: expected object from GET repos/o/first" in out
+    assert "second settings — up to date" in out

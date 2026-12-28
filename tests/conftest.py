@@ -14,6 +14,7 @@ from copier import run_copy
 import sync
 import sync_pr
 import sync_self_host
+import timed_run
 from sync_pr import SYNC_BRANCH, GitHubError
 
 REPO_ROOT = Path(__file__).parent.parent
@@ -143,6 +144,20 @@ def _no_real_github(monkeypatch):
 
     monkeypatch.setattr(sync_pr, "github", refuse)
     monkeypatch.setattr(sync_pr, "token_scopes", refuse)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_gh(monkeypatch):
+    """The same for `gh` itself. pytest.fail isn't an Exception, so the scripts'
+    per-repo boundaries can't report it as that repo's failure and move on."""
+    run = timed_run.run
+
+    def guarded(cmd, **kwargs):
+        if cmd[0] == "gh":
+            pytest.fail(f"test ran the real gh: {cmd}")
+        return run(cmd, **kwargs)
+
+    monkeypatch.setattr(timed_run, "run", guarded)
 
 
 @pytest.fixture
