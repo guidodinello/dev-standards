@@ -22,22 +22,31 @@ replace that single function with an in-memory fake. Per repo:
    points at the base commit and an open PR never goes empty mid-update.
 4. The PR is always reconciled, even when no commit was needed: opened if missing,
    its title and body rewritten if they differ. A run that failed after moving the
-   branch is repaired by the next one.
+   branch is repaired by the next one. Auto-merge left on by an earlier pin-only
+   run is turned off before the branch moves, and a failure to do so stops there:
+   otherwise content that isn't pin-only could merge itself. Turning it on comes
+   last, and a refusal is only noted.
 5. A result with conflicts left asks for a draft. If GitHub refuses the draft (for
    any reason; draft availability on private repos has depended on the plan), it
    falls back to a normal PR titled `[conflicts] ...` whose body says not to merge.
    The rendered pre-commit config's `check-merge-conflict` hook keeps CI red while
    any conflict marker remains, in any file.
+
+A write that times out may or may not have reached GitHub. It is raised as
+GitHubTimeout, the steps after it don't run, and nothing is retried: the next run
+reads the state again (branch head, PR list, title and body, auto-merge) and does only
+what is missing.
 """
 
 import base64
-import contextlib
 import hashlib
 import json
 import re
 import subprocess
 from enum import Enum
 from typing import TYPE_CHECKING, Any, NamedTuple
+
+import timed_run
 
 if TYPE_CHECKING:
     from sync import Result
@@ -79,6 +88,14 @@ class GitHubError(Exception):
         self.message = message
 
 
+class GitHubTimeout(GitHubError):
+    """No answer in time, so no status: a write's outcome is unknown. Code that acts on
+    a status (404: missing, 422: refused) must never take it for one."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(None, message)
+
+
 class Action(Enum):
     OPENED = "opened PR"
     OPENED_DRAFT = "opened draft PR"
@@ -92,13 +109,14 @@ def github(method: str, path: str, payload: dict[str, Any] | None = None) -> Any
     cmd = ["gh", "api", "-X", method, path]
     if payload is not None:
         cmd += ["--input", "-"]
-    proc = subprocess.run(
-        cmd,
-        input=json.dumps(payload) if payload is not None else None,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = timed_run.run(
+            cmd,
+            input=json.dumps(payload) if payload is not None else None,
+            timeout=timed_run.API_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise GitHubTimeout(timed_run.timeout_message(method, path)) from e
     if proc.returncode != 0:
         status = re.search(r"\(HTTP (\d{3})\)", proc.stderr)
         raise GitHubError(int(status.group(1)) if status else None, proc.stderr.strip())
@@ -112,7 +130,10 @@ def token_scopes() -> set[str]:
     """The classic OAuth scopes of gh's token. Read-only. Raises GitHubError when
     they can't be read: the lookup failed, or the token reports none (fine-grained),
     so `workflow` can't be verified."""
-    proc = subprocess.run(["gh", "api", "-i", "user"], capture_output=True, text=True)
+    try:
+        proc = timed_run.run(["gh", "api", "-i", "user"], timeout=timed_run.API_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        raise GitHubTimeout(f"couldn't read gh's token scopes: {e}") from e
     if proc.returncode != 0:
         raise GitHubError(None, f"couldn't read gh's token scopes: {proc.stderr.strip()}")
     match = re.search(r"^x-oauth-scopes:(.*)$", proc.stdout, re.M | re.I)
@@ -316,7 +337,7 @@ def _set_ref(repo_path: str, branch: str, sha: str) -> None:
 
 def push_commit(org: str, repo: str, result: Result, text: PrText) -> str:
     """Commit the change set on top of the base commit and point the sync branch at
-    it. Returns the new commit's oid."""
+    it. Returns a note for the report, usually empty."""
     repo_path = f"repos/{org}/{repo}"
     _set_ref(repo_path, SCRATCH_BRANCH, result.base_sha)
     headline, body = commit_message(result, text)
@@ -350,9 +371,13 @@ def push_commit(org: str, repo: str, result: Result, text: PrText) -> str:
     oid = data["data"]["createCommitOnBranch"]["commit"]["oid"]
     _set_ref(repo_path, SYNC_BRANCH, oid)
     # Cleanup only: a leftover scratch ref is reset by the next run.
-    with contextlib.suppress(GitHubError):
+    try:
         github("DELETE", f"{repo_path}/git/refs/heads/{SCRATCH_BRANCH}")
-    return oid
+    except GitHubTimeout:
+        return f"deleting the scratch branch {SCRATCH_BRANCH} timed out; it may be left over"
+    except GitHubError:
+        pass
+    return ""
 
 
 def _branch_head(repo_path: str, branch: str) -> str | None:
@@ -375,25 +400,49 @@ def _declined(repo_path: str, pulls: list[dict[str, Any]], result: Result) -> st
     return None
 
 
-def reconcile_auto_merge(pr: dict[str, Any], result: Result) -> str:
-    """Auto-merge (squash, still gated on the required checks) for a pin-only sync,
-    off for anything else, including a PR an earlier pin-only run left it on for.
-    Returns a note for the report. A refusal (auto-merge disabled in the repo's
-    settings, say) is reported, not raised: the PR itself is fine."""
-    want = result.pin_only and not result.conflicted_files
-    has = pr.get("auto_merge") is not None
-    if want == has:
-        return "auto-merge on" if has else ""
-    query = _ENABLE_AUTO_MERGE if want else _DISABLE_AUTO_MERGE
+def _wants_auto_merge(result: Result) -> bool:
+    return result.pin_only and not result.conflicted_files
+
+
+def turn_off_auto_merge(pr: dict[str, Any], result: Result) -> str:
+    """Turn off the auto-merge an earlier pin-only run left on, when the new result
+    isn't pin-only. Must run before the branch moves: any failure is raised, because
+    going on would let the new content merge itself. Returns a note for the report."""
+    if pr.get("auto_merge") is None or _wants_auto_merge(result):
+        return ""
+    query = {"query": _DISABLE_AUTO_MERGE, "variables": {"id": pr["node_id"]}}
     try:
-        github("POST", "graphql", {"query": query, "variables": {"id": pr["node_id"]}})
+        github("POST", "graphql", query)
     except GitHubError as e:
-        return f"auto-merge not {'enabled' if want else 'disabled'}: {e.message}"
-    return "auto-merge on" if want else "auto-merge off (no longer pin-only)"
+        raise GitHubError(
+            e.status,
+            f"couldn't turn auto-merge off on {pr['html_url']}, and this sync isn't "
+            f"pin-only, so the branch was not moved: {e.message}",
+        ) from e
+    return "auto-merge off (no longer pin-only)"
 
 
-def _with_note(url: str, note: str) -> str:
-    return f"{url} ({note})" if note else url
+def turn_on_auto_merge(pr: dict[str, Any], result: Result) -> str:
+    """Auto-merge (squash, still gated on the required checks) for a pin-only sync.
+    Returns a note for the report. A refusal (auto-merge disabled in the repo's
+    settings, say) is reported, not raised: the PR itself is fine. After a timeout
+    nobody knows whether it is on, so that is raised."""
+    if not _wants_auto_merge(result):
+        return ""
+    if pr.get("auto_merge") is None:
+        query = {"query": _ENABLE_AUTO_MERGE, "variables": {"id": pr["node_id"]}}
+        try:
+            github("POST", "graphql", query)
+        except GitHubTimeout as e:
+            raise GitHubTimeout(f"turning auto-merge on for {pr['html_url']}: {e.message}") from e
+        except GitHubError as e:
+            return f"auto-merge not enabled: {e.message}"
+    return "auto-merge on"
+
+
+def _with_notes(url: str, *notes: str) -> str:
+    text = "; ".join(note for note in notes if note)
+    return f"{url} ({text})" if text else url
 
 
 def apply_repo(
@@ -434,8 +483,8 @@ def apply_repo(
                 f"a sync PR for this template commit was closed without merging ({declined})"
             )
 
-    if not current:
-        push_commit(org, repo, result, text)
+    turned_off = turn_off_auto_merge(open_pr, result) if open_pr is not None else ""
+    leftover = "" if current else push_commit(org, repo, result, text)
     title, body = text.title, text.body
     conflicts = bool(result.conflicted_files)
 
@@ -449,33 +498,33 @@ def apply_repo(
             )
             marked_ready = True
         want_title = CONFLICTS_PREFIX + title if conflicts and not open_pr.get("draft") else title
-        auto_merge = reconcile_auto_merge(open_pr, result)
-        if (
+        up_to_date = (
             current
             and not marked_ready
             and open_pr["title"] == want_title
             and open_pr.get("body") == body
-        ):
-            return (
-                Action.SKIPPED,
-                f"already up to date ({_with_note(open_pr['html_url'], auto_merge)})",
-            )
-        github(
-            "PATCH",
-            f"{repo_path}/pulls/{open_pr['number']}",
-            {"title": want_title, "body": body},
         )
-        return Action.UPDATED, _with_note(open_pr["html_url"], auto_merge)
+        if not up_to_date:
+            github(
+                "PATCH",
+                f"{repo_path}/pulls/{open_pr['number']}",
+                {"title": want_title, "body": body},
+            )
+        turned_on = turn_on_auto_merge(open_pr, result)
+        detail = _with_notes(open_pr["html_url"], turned_off, turned_on, leftover)
+        if up_to_date:
+            return Action.SKIPPED, f"already up to date ({detail})"
+        return Action.UPDATED, detail
 
     new_pr = {"title": title, "head": SYNC_BRANCH, "base": result.base_branch, "body": body}
     if not conflicts:
         pr = github("POST", f"{repo_path}/pulls", new_pr)
-        return Action.OPENED, _with_note(pr["html_url"], reconcile_auto_merge(pr, result))
+        return Action.OPENED, _with_notes(pr["html_url"], turn_on_auto_merge(pr, result), leftover)
     try:
         pr = github("POST", f"{repo_path}/pulls", {**new_pr, "draft": True})
-        return Action.OPENED_DRAFT, pr["html_url"]
+        return Action.OPENED_DRAFT, _with_notes(pr["html_url"], leftover)
     except GitHubError as e:
         if e.status != 422:
             raise
     pr = github("POST", f"{repo_path}/pulls", {**new_pr, "title": CONFLICTS_PREFIX + title})
-    return Action.OPENED_CONFLICTS, pr["html_url"]
+    return Action.OPENED_CONFLICTS, _with_notes(pr["html_url"], leftover)

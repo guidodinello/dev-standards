@@ -1,7 +1,9 @@
 import base64
 import hashlib
 import importlib.util
+import json
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -15,7 +17,7 @@ import sync
 import sync_pr
 import sync_self_host
 import timed_run
-from sync_pr import SYNC_BRANCH, GitHubError
+from sync_pr import SYNC_BRANCH, GitHubError, GitHubTimeout
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -160,6 +162,37 @@ def _no_real_gh(monkeypatch):
     monkeypatch.setattr(timed_run, "run", guarded)
 
 
+def time_out(cmd, *, timeout, **_):
+    raise timed_run.CommandTimeout(cmd, timeout, stderr="connecting to host")
+
+
+def fail_with(stderr: str):
+    def fail(cmd, **_):
+        raise subprocess.CalledProcessError(128, cmd, "", stderr)
+
+    return fail
+
+
+@pytest.fixture
+def on_command(monkeypatch):
+    """on_command(match, instead): the next command whose text contains `match` is
+    answered by `instead`; every other one, before and after, runs for real."""
+
+    def install(match, instead):
+        run = timed_run.run
+        pending = [match]
+
+        def patched(cmd, **kwargs):
+            if pending and match in shlex.join(cmd):
+                pending.clear()
+                return instead(cmd, **kwargs)
+            return run(cmd, **kwargs)
+
+        monkeypatch.setattr(timed_run, "run", patched)
+
+    return install
+
+
 @pytest.fixture
 def origins(monkeypatch):
     """Repo name -> local origin repo; sync.clone_command clones from it."""
@@ -193,6 +226,18 @@ def onboarded(project, origins):
     return template, origin
 
 
+@pytest.fixture
+def healthy(onboarded, origins, tmp_path):
+    """A second onboarded repo, registered as `healthy`: what a run that survives the
+    first one's failure must still get to."""
+    path = tmp_path / "healthy"
+    path.mkdir()
+    git(path, "clone", "-q", str(onboarded[1]), ".")
+    git(path, "config", "uploadpack.allowFilter", "true")
+    origins["healthy"] = path
+    return path
+
+
 # ── a fake GitHub for --apply (sync_pr.github replaced) ─────────────────────
 
 
@@ -216,6 +261,8 @@ class FakeGitHub:
         self.fail_commit_for: set[str] = set()
         self.fail_once: dict[tuple[str, str], GitHubError] = {}  # (method, path suffix)
         self.refuse_graphql: set[str] = set()  # mutation names GitHub refuses
+        # (method, text in the path or payload): applied, but the answer never arrives
+        self.time_out_once: set[tuple[str, str]] = set()
 
     def _pr_by_node(self, node_id: str) -> dict:
         return next(pr for pulls in self.pulls.values() for pr in pulls if pr["node_id"] == node_id)
@@ -252,6 +299,14 @@ class FakeGitHub:
         return sha
 
     def __call__(self, method, path, payload=None):
+        answer = self._answer(method, path, payload)
+        for lost in self.time_out_once:
+            if method == lost[0] and lost[1] in f"{path} {json.dumps(payload)}":
+                self.time_out_once.remove(lost)
+                raise GitHubTimeout(timed_run.timeout_message(method, path))
+        return answer
+
+    def _answer(self, method, path, payload):
         self.calls.append((method, path, payload))
         for (fail_method, suffix), error in list(self.fail_once.items()):
             if method == fail_method and path.endswith(suffix):

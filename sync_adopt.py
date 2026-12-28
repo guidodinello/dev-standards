@@ -21,7 +21,6 @@ decision 2 in docs/template-sync.md).
 
 import argparse
 import difflib
-import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -31,6 +30,7 @@ from pathlib import Path
 import init
 import sync
 import sync_pr
+import timed_run
 from sync import ANSWERS_FILE, Result, Status
 
 CI_WORKFLOW = ".github/workflows/ci.yml"
@@ -183,7 +183,10 @@ def adopt_repo(org: str, repo: str, workdir: Path) -> Adoption:
     answers = detect(dest)
     template = workdir / "_dev-standards-template"
     # Full clone: rendering an older commit needs history.
-    sync._run(["git", "clone", "-q", template_source(), str(template)])
+    sync._run(
+        ["git", "clone", "-q", template_source(), str(template)],
+        timeout=timed_run.CLONE_TIMEOUT,
+    )
     found = candidates(template, answers, dest)
     if not found:
         raise AdoptError("no template commit renders for these answers")
@@ -327,11 +330,8 @@ def main(argv: list[str]) -> int:
     with tempfile.TemporaryDirectory(prefix="dev-standards-adopt-") as tmp:
         try:
             adoption = adopt_repo(org, args.repo, Path(tmp).resolve())  # as in sync.main
-        except subprocess.CalledProcessError as e:
-            print(f"[error] {args.repo}: {(e.stderr or str(e)).strip()}")
-            return 1
         except Exception as e:  # one repo: report it rather than a traceback
-            print(f"[error] {args.repo}: {type(e).__name__}: {e}")
+            print(f"[error] {args.repo}: {sync.failure_message(e)}")
             return 1
     print(report(adoption), end="")
     if not args.apply:

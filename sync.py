@@ -16,7 +16,12 @@ from to dev-standards' main HEAD), then resolves pin-only conflicts and reports:
     clean       the update applies without conflicts ("answers only" when nothing
                 but `_commit` in .copier-answers.yml changed)
     conflicts   some hunks need a human; Copier's inline markers are left in the diff
-    error       the clone or the update failed (the other repos still run)
+    error       the clone or the update failed or timed out (the other repos still run)
+
+Every `gh` and `git` command run here has a time limit (timed_run.py). Copier's own git
+commands don't: `copier update` fetches the template from its remote, so a stuck
+connection there can still hang the run, and Ctrl-C stops it. Clones run without a
+terminal, so git or ssh can't ask for a passphrase or a host key: use an agent.
 
 Pin conflicts (decided in docs/template-sync.md): when the repo's Dependabot and
 the template both bumped the same pin, the conflict hunk is resolved to the newer
@@ -49,6 +54,7 @@ repos work).
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -69,6 +75,7 @@ except ImportError:
     )
 
 import sync_pr
+import timed_run
 from sync_self_host import ACTION_USES, PRE_COMMIT_REV, apply_pins, extract_pins, sync_pins
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "github-standard.json"
@@ -240,21 +247,32 @@ def bump_template_pins(
 
 
 def _git_out(cwd: Path, *args: str) -> str | None:
-    """A git command's stdout, or None when it fails (callers fail closed)."""
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    """A git command's stdout, or None when it fails (callers fail closed). A timeout
+    raises: callers read None as an answer ("different", "no such file")."""
+    proc = timed_run.run(["git", *args], cwd=cwd, timeout=timed_run.GIT_TIMEOUT)
     return proc.stdout if proc.returncode == 0 else None
 
 
-def template_clone(src_path: str, workdir: Path) -> Path | None:
+class TemplateCloneError(Exception):
+    """The template a repo was rendered from can't be cloned."""
+
+
+def template_clone(src_path: str, workdir: Path) -> Path:
     """A clone of the template (no checkout: Copier and `git show` read commits), made
     once per workdir (one sync run). Not bare: Copier copies a bare repo as a plain
     directory. Not partial (--filter): Copier clones it again, and that fails on the
-    blobs a partial clone lacks."""
+    blobs a partial clone lacks. Every repo in the run shares it, so it gets its final
+    name only once complete: what a killed clone leaves behind is never used."""
     dest = workdir / ".dev-standards-template"
     if not dest.exists():
-        cmd = ["clone", "-q", "--no-checkout", src_path, str(dest)]
-        if _git_out(workdir, *cmd) is None:
-            return None
+        partial = workdir / ".dev-standards-template.partial"
+        shutil.rmtree(partial, ignore_errors=True)
+        cmd = ["git", "clone", "-q", "--no-checkout", src_path, str(partial)]
+        try:
+            _run(cmd, cwd=workdir, timeout=timed_run.CLONE_TIMEOUT)
+        except subprocess.CalledProcessError as e:
+            raise TemplateCloneError(f"{src_path}: {e.stderr.strip()}") from e
+        partial.rename(dest)
     return dest
 
 
@@ -352,22 +370,36 @@ def clone_command(org: str, repo: str, dest: Path) -> list[str]:
     return ["gh", "repo", "clone", f"{org}/{repo}", str(dest), "--", *CLONE_FLAGS]
 
 
-def _run(cmd: list[str], cwd: Path | None = None) -> str:
-    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True).stdout
+def _run(cmd: list[str], cwd: Path | None = None, *, timeout: float | None = None) -> str:
+    limit = timed_run.GIT_TIMEOUT if timeout is None else timeout
+    return timed_run.run(cmd, cwd=cwd, timeout=limit, check=True).stdout
 
 
 def clone(org: str, repo: str, dest: Path) -> bool:
     """Clone `repo`'s default branch into `dest`, not checked out yet (a repo that
     isn't onboarded needs no blobs). Returns whether it has a .copier-answers.yml."""
-    _run(clone_command(org, repo, dest))
-    probe = subprocess.run(
-        ["git", "cat-file", "-e", f"HEAD:{ANSWERS_FILE}"], cwd=dest, capture_output=True
+    _run(clone_command(org, repo, dest), timeout=timed_run.CLONE_TIMEOUT)
+    # A blobless clone: this downloads the file, and checkout() below the rest.
+    probe = timed_run.run(
+        ["git", "cat-file", "-e", f"HEAD:{ANSWERS_FILE}"],
+        cwd=dest,
+        timeout=timed_run.CLONE_TIMEOUT,
     )
     return probe.returncode == 0
 
 
 def checkout(dest: Path) -> None:
-    _run(["git", "checkout", "-q"], cwd=dest)
+    _run(["git", "checkout", "-q"], cwd=dest, timeout=timed_run.CLONE_TIMEOUT)
+
+
+def failure_message(error: Exception) -> str:
+    """What an `[error]` line says. A failed command's own stderr is the reason (ssh
+    refusing a key, say); a timeout's text already carries it."""
+    if isinstance(error, subprocess.CalledProcessError):
+        return (error.stderr or str(error)).strip()
+    if isinstance(error, timed_run.CommandTimeout):
+        return str(error)
+    return f"{type(error).__name__}: {error}".strip()
 
 
 def sync_repo(org: str, repo: str, workdir: Path) -> Result:
@@ -377,15 +409,13 @@ def sync_repo(org: str, repo: str, workdir: Path) -> Result:
             return Result(repo, Status.NOT_ONBOARDED)
         checkout(dest)
         return update_clone(repo, dest)
-    except subprocess.CalledProcessError as e:
-        return Result(repo, Status.ERROR, message=(e.stderr or str(e)).strip())
     # The per-repo boundary: one repo's failure must not stop the others. Copier
     # raises more than CopierError here (ValueError for a `_commit` the template
     # doesn't have, plumbum's ProcessExecutionError when `_src_path` can't be
     # cloned), so catch any Exception. KeyboardInterrupt and SystemExit aren't
     # Exceptions: Ctrl-C still stops the run.
     except Exception as e:
-        return Result(repo, Status.ERROR, message=f"{type(e).__name__}: {e}".strip())
+        return Result(repo, Status.ERROR, message=failure_message(e))
 
 
 def update_clone(repo: str, dest: Path) -> Result:
@@ -412,11 +442,7 @@ def update_clone(repo: str, dest: Path) -> Result:
     conflicted = []
     for rel in unmerged:
         path = dest / rel
-        whole_file = (
-            resolve_pin_only_file(template, old_commit, new_commit, dest, rel)
-            if template is not None
-            else None
-        )
+        whole_file = resolve_pin_only_file(template, old_commit, new_commit, dest, rel)
         if whole_file is not None:
             text, resolved, left = *whole_file, 0
         else:
@@ -430,11 +456,6 @@ def update_clone(repo: str, dest: Path) -> Result:
     changed = _run(["git", "diff", "--cached", "--name-only", "HEAD"], cwd=dest).split()
     changes, unsupported_modes = _staged_changes(dest)
     new_answers = (dest / ANSWERS_FILE).read_text()
-    missing = (
-        missing_template_files(template, new_commit, new_answers, dest)
-        if template is not None
-        else ()
-    )
 
     if conflicted:
         status = Status.CONFLICTS
@@ -457,7 +478,7 @@ def update_clone(repo: str, dest: Path) -> Result:
         template_url=_answer(new_answers, "_src_path"),
         changes=changes,
         unsupported_modes=unsupported_modes,
-        missing_files=missing,
+        missing_files=missing_template_files(template, new_commit, new_answers, dest),
     )
 
 

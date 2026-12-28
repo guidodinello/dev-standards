@@ -8,6 +8,7 @@ same shallow, blobless, no-checkout flags, so the probe, the checkout and
 
 import json
 import shutil
+from pathlib import Path
 
 import pytest
 import yaml
@@ -23,8 +24,10 @@ from conftest import (
     copy_template,
     edit,
     edit_template,
+    fail_with,
     git,
     import_module_from_path,
+    time_out,
 )
 from copier import run_copy
 
@@ -585,3 +588,96 @@ def test_a_malformed_skip_entry_is_an_error_and_the_repo_is_not_touched(
     config.write_text(json.dumps({"org": "org", "repos": {"repo": entry}}))
     assert sync.main(["--config", str(config)]) == 1
     assert "[error] repo: github-standard.json: template_sync" in capsys.readouterr().out
+
+
+# ── a stuck or refused git command is that repo's error, never an answer ──────
+
+TEMPLATE_CLONE = "git clone -q --no-checkout"
+
+
+@pytest.fixture
+def dry_run(tmp_path, capsys):
+    """main() over the named repos, as a dry run."""
+
+    def run(*repos):
+        config = tmp_path / "github-standard.json"
+        config.write_text(json.dumps({"org": "org", "repos": {name: {} for name in repos}}))
+        return sync.main(["--config", str(config)]), capsys.readouterr().out
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("--filter=blob:none", id="repo-clone"),
+        pytest.param("git cat-file -e", id="answers-file-probe"),  # not "not onboarded"
+        pytest.param("git checkout", id="checkout"),
+        pytest.param(TEMPLATE_CLONE, id="template-clone"),  # not "no missing files"
+        pytest.param("git show HEAD:", id="pin-only-check"),  # not "beyond pins"
+    ],
+)
+def test_a_stuck_command_is_that_repos_error_and_the_next_repo_syncs(
+    onboarded, healthy, on_command, dry_run, command
+):
+    template, _ = onboarded
+    edit_template(template, CACHE_PIN, CACHE_PIN_C)
+    on_command(command, time_out)
+
+    code, out = dry_run("repo", "healthy")
+
+    assert code == 1
+    (error,) = [line for line in out.splitlines() if line.startswith("[error] repo: ")]
+    assert command in error
+    assert "timed out after" in error
+    assert error.endswith("connecting to host")  # what git had said by then
+    assert "[clean] healthy: pin bumps only" in out
+
+
+def test_a_stuck_template_diff_is_not_read_as_a_changed_copier_yml(onboarded, on_command, dry_run):
+    """A conflicted file is resolved from the template's own history. A git command that
+    fails there keeps Copier's conflict; one that is stuck says nothing."""
+    template, origin = onboarded
+    edit(origin, CI, CACHE_PIN, CACHE_PIN_B, "dependabot bump")
+    edit_template(template, CACHE_PIN, CACHE_PIN_C)
+    on_command("git diff --quiet", time_out)
+
+    code, out = dry_run("repo")
+
+    assert code == 1
+    assert "[error] repo: `git diff --quiet" in out
+
+
+def test_what_a_killed_template_clone_left_behind_is_never_used(
+    onboarded, healthy, on_command, dry_run
+):
+    template, _ = onboarded
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+
+    def killed_halfway(cmd, **kwargs):
+        partial = Path(cmd[-1])
+        partial.mkdir()
+        (partial / "half-a-pack").write_text("x")
+        time_out(cmd, **kwargs)
+
+    on_command(TEMPLATE_CLONE, killed_halfway)
+
+    code, out = dry_run("repo", "healthy")
+
+    assert code == 1
+    assert "[error] repo: " in out
+    assert "[clean] healthy" in out
+
+
+@pytest.mark.parametrize("command", ["--filter=blob:none", TEMPLATE_CLONE])
+def test_the_reason_git_or_ssh_gives_reaches_the_error_line(
+    onboarded, on_command, dry_run, command
+):
+    """Clones have no terminal: a prompt becomes a refusal, and this is where it shows."""
+    on_command(command, fail_with("Host key verification failed.\n"))
+
+    code, out = dry_run("repo")
+
+    assert code == 1
+    (error,) = [line for line in out.splitlines() if line.startswith("[error] repo: ")]
+    assert error.endswith("Host key verification failed.")
