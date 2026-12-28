@@ -20,7 +20,7 @@ from to dev-standards' main HEAD), then resolves pin-only conflicts and reports:
 
 Every `gh` and `git` command run here has a time limit (timed_run.py). Copier's own git
 commands don't: `copier update` fetches the template from its remote, so a stuck
-connection there can still hang the run, and Ctrl-C stops it. Clones run without a
+connection there can still hang the run, and Ctrl-C stops it. The ones run here have no
 terminal, so git or ssh can't ask for a passphrase or a host key: use an agent.
 
 Pin conflicts (decided in docs/template-sync.md): when the repo's Dependabot and

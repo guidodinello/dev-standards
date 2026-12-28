@@ -51,7 +51,9 @@ file would be wrong (`--force` renders them all; an existing `CHANGELOG.md` does
 count: `copier update` never renders it, so a sync neither adds nor changes it). With `--apply` it refuses a dirty
 dev-standards checkout or a HEAD that isn't on `origin/main` (the answers file would
 record a template commit the remote doesn't have); a dry run only warns. It also warns
-when the checkout is behind the remote. `--render-to` renders whatever is checked out.
+when the checkout is behind the remote, or when it can't tell because `git ls-remote`
+failed (it can't prompt either: see "git can't prompt" under § Syncing template changes).
+`--render-to` renders whatever is checked out.
 A `gh` or `git` call that gets stuck is ended after 60 s: before the first write it stops
 the run with nothing written, and `--checks` stops the same way instead of guessing. In
 the follow-up checklist, which runs after the writes, it is reported, the rest of the
@@ -146,9 +148,11 @@ finishes what is missing.
 
 - **Copier's own git calls have no limit.** `copier update` fetches the template from its
   remote, so a stuck connection there can still hang the run. Ctrl-C stops it.
-- **Clones can't prompt.** They run without a terminal, so a passphrase or an unknown
-  host key is a failure, with git's or ssh's own message on the repo's `[error]` line. Use
-  an agent (ssh-agent, 1Password, a keychain), and connect to the host once by hand.
+- **git can't prompt.** Every git call these scripts make to a remote (clones, the files a
+  blobless clone downloads later, `init.py`'s `git ls-remote`) runs without a terminal, so
+  a passphrase or an unknown host key is a failure. git's or ssh's own message is on the
+  repo's `[error]` line, or in `init.py`'s warning. Use an agent (ssh-agent, 1Password, a
+  keychain), and connect to the host once by hand.
 - **`_src_path` must be a URL or path git can clone.** `init.py` and `adopt` write the
   full URL. A hand-written Copier shorthand (`gh:owner/repo`) is that repo's `error`.
 

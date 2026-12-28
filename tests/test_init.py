@@ -1,7 +1,12 @@
+import contextlib
 import json
+import os
 import re
 import shlex
+import signal
 import subprocess
+import sys
+import time
 
 import pytest
 import yaml
@@ -623,3 +628,130 @@ def test_checks_mode_stops_on_a_stuck_call_instead_of_answering(
     assert "timed out after 60s" in out
     assert "aggregate" not in out
     assert "ever run" not in out
+
+
+# ── Ctrl-C while github-standard.py runs ──────────────────────────────────────
+
+# Each script sets the handler itself: a shell starts background jobs with SIGINT
+# ignored, and that would be inherited all the way down.
+_PRELUDE = f"""\
+import os, pathlib, signal, sys, time
+sys.path.insert(0, {str(REPO_ROOT)!r})
+signal.signal(signal.SIGINT, signal.default_int_handler)
+import timed_run
+"""
+_RUN_INIT = f"""{_PRELUDE}
+import init
+init.REPO_ROOT = pathlib.Path.cwd()
+timed_run.STOP_GRACE = float(sys.argv[1])
+init.apply_github_standard("x")
+"""
+# Stands in for github-standard.py with a `gh` call in flight. `gh` doesn't end on
+# SIGTERM, so stopping it always takes longer than the 0.25 s subprocess.run allows.
+_DELEGATE = f"""{_PRELUDE}
+timed_run.STOP_GRACE = float(pathlib.Path("child-grace").read_text())
+gh = "trap 'touch asked-to-stop' TERM; echo $$ > new; mv new gh-pid; while :; do sleep 0.1; done"
+try:
+    timed_run.run(["sh", "-c", gh], timeout=60)
+finally:
+    time.sleep(0.5)
+    pathlib.Path("cleaned-up").touch()
+"""
+_STUCK_DELEGATE = f"""{_PRELUDE}
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+pathlib.Path("new").write_text(str(os.getpid()))
+pathlib.Path("new").rename("gh-pid")
+time.sleep(60)
+"""
+
+
+def _wait_until(condition) -> bool:
+    deadline = time.monotonic() + 20
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return condition()
+
+
+def _gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@pytest.fixture
+def delegating(tmp_path):
+    """Starts init.py's delegate call in a process group of its own, as in a terminal,
+    and returns it once the stand-in for `gh` runs. The group gets every Ctrl-C."""
+    started = []
+
+    def start(delegate: str, *, grace: float, child_grace: float) -> subprocess.Popen[str]:
+        script = tmp_path / "github-standard.py"
+        script.write_text(f"#!{sys.executable}\n{delegate}")
+        script.chmod(0o755)
+        (tmp_path / "child-grace").write_text(str(child_grace))
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _RUN_INIT, str(grace)],
+            cwd=tmp_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        started.append(proc)
+        assert _wait_until((tmp_path / "gh-pid").exists)
+        return proc
+
+    yield start
+    for proc in started:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(int((tmp_path / "gh-pid").read_text()), signal.SIGKILL)
+
+
+def test_ctrl_c_lets_github_standard_stop_its_own_gh_first(delegating, tmp_path):
+    proc = delegating(_DELEGATE, grace=5, child_grace=1)
+
+    os.killpg(proc.pid, signal.SIGINT)
+    proc.communicate(timeout=30)
+
+    assert proc.returncode == -signal.SIGINT  # still an interrupt for whoever ran it
+    assert (tmp_path / "cleaned-up").exists()
+    assert _wait_until(lambda: _gone(int((tmp_path / "gh-pid").read_text())))
+
+
+def test_a_second_ctrl_c_stops_gh_at_once_and_still_leaves_no_orphan(delegating, tmp_path):
+    proc = delegating(_DELEGATE, grace=20, child_grace=60)  # one Ctrl-C would take 60 s
+    os.killpg(proc.pid, signal.SIGINT)
+    assert _wait_until((tmp_path / "asked-to-stop").exists)
+
+    os.killpg(proc.pid, signal.SIGINT)
+    proc.communicate(timeout=30)
+
+    assert proc.returncode == -signal.SIGINT
+    assert (tmp_path / "cleaned-up").exists()
+    assert _wait_until(lambda: _gone(int((tmp_path / "gh-pid").read_text())))
+
+
+def test_ctrl_c_does_not_wait_forever_for_a_stuck_github_standard(delegating, tmp_path):
+    proc = delegating(_STUCK_DELEGATE, grace=0.2, child_grace=0)
+
+    os.killpg(proc.pid, signal.SIGINT)
+    out, _ = proc.communicate(timeout=30)
+
+    assert proc.returncode == -signal.SIGINT
+    assert "a gh call it started may still be running" in out
+    assert _wait_until(lambda: _gone(int((tmp_path / "gh-pid").read_text())))
+
+
+def test_a_failed_remote_check_is_a_warning_with_gits_reason(checkout, capsys):
+    """git has no terminal here, so a passphrase or host-key prompt fails instead."""
+    _git(checkout, "remote", "add", "origin", str(checkout / "nowhere"))
+
+    init.check_template_checkout(checkout, apply=True)  # doesn't stop the run
+
+    out = capsys.readouterr().out
+    assert "Couldn't check this dev-standards checkout against the remote main" in out
+    assert "does not appear to be a git repository" in out

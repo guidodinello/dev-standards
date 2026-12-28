@@ -49,6 +49,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from fnmatch import fnmatch
 from pathlib import Path
@@ -288,7 +289,7 @@ def check_template_checkout(repo: Path, *, apply: bool) -> None:
     untracked change into a throwaway commit, and a local-only commit is no
     better. A dry run writes nothing, so it only warns about what --apply would
     refuse. Either way, warn when the checkout is behind the remote main — the
-    stale-pins incident in issue #53."""
+    stale-pins incident in issue #53 — or when that can't be checked."""
     problems = []
     if _git(repo, "status", "--porcelain").stdout.strip():
         problems.append(
@@ -308,7 +309,13 @@ def check_template_checkout(repo: Path, *, apply: bool) -> None:
             log_warn(f"--apply would refuse: {problem}")
     if problems and apply:
         sys.exit(1)
-    remote = _git(repo, "ls-remote", "origin", "refs/heads/main").stdout.split()
+    ls_remote = _git(repo, "ls-remote", "origin", "refs/heads/main")
+    if ls_remote.returncode != 0:
+        log_warn(
+            "Couldn't check this dev-standards checkout against the remote main, so templates "
+            f"may be stale: {ls_remote.stderr.strip()}"
+        )
+    remote = ls_remote.stdout.split()
     head = _git(repo, "rev-parse", "HEAD").stdout.strip()
     if remote and remote[0] != head:
         log_warn(
@@ -593,10 +600,40 @@ def apply_github_standard(repo: str) -> int:
     """Run `github-standard.py <repo> --apply`; returns its exit code. No time limit on
     purpose: each gh call inside it has its own, and the first one that times out ends
     the run for this repo. A limit out here could kill it in the middle of a write and
-    lose its report that the write's outcome is unknown."""
-    return subprocess.run(
-        ["./github-standard.py", repo, "--apply"], cwd=REPO_ROOT, check=False
-    ).returncode
+    lose its report that the write's outcome is unknown.
+
+    Ctrl-C is the exception. It reaches github-standard.py too, and only that script can
+    stop its gh call, which runs in a session of its own. `subprocess.run` would kill the
+    script 0.25 s later, maybe before it has done so, so this waits for it to finish and
+    then re-raises. A second Ctrl-C doesn't cut the wait short: it makes the script kill
+    its gh call at once. Only a script still running at the end of a bounded wait is
+    killed, with a message that its gh call may have survived."""
+    with subprocess.Popen(["./github-standard.py", repo, "--apply"], cwd=REPO_ROOT) as proc:
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            _await_interrupted(proc)
+            raise
+
+
+def _await_interrupted(proc: subprocess.Popen) -> None:
+    """Wait for an interrupted script to stop its own command, then kill it if it hasn't."""
+    # timed_run takes up to two graces to stop a command; the third is the margin.
+    limit = 3 * timed_run.STOP_GRACE
+    deadline = time.monotonic() + limit
+    while True:
+        try:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+            return
+        except KeyboardInterrupt:
+            continue
+        except subprocess.TimeoutExpired:
+            log_err(
+                f"github-standard.py didn't stop within {limit}s of Ctrl-C, so it was killed: "
+                "a gh call it started may still be running, and a write may still reach GitHub."
+            )
+            proc.kill()
+            return
 
 
 def stopped_by_timeout(error: subprocess.TimeoutExpired) -> int:
