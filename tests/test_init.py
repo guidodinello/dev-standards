@@ -1,9 +1,18 @@
+import contextlib
+import json
+import os
 import re
+import shlex
+import signal
 import subprocess
+import sys
+import time
 
 import pytest
 import yaml
-from conftest import REPO_ROOT, import_module_from_path, rendered
+from conftest import REPO_ROOT, import_module_from_path, rendered, time_out
+
+import timed_run
 
 init = import_module_from_path("dev_standards_init", REPO_ROOT / "init.py")
 
@@ -486,3 +495,263 @@ def test_release_flag_parses(monkeypatch):
     monkeypatch.setattr(init, "run_bootstrap_mode", lambda a: seen.setdefault("r", a.release) or 0)
     init.main()
     assert seen["r"] is True
+
+
+# ── a stuck gh or git call ────────────────────────────────────────────────────
+
+
+class FakeCommands:
+    """Every git and gh command init.py runs, answered as for a clean, up-to-date
+    checkout and a repo whose one ruleset targets another branch. A command whose text
+    is exactly `stuck` times out."""
+
+    def __init__(self) -> None:
+        self.stuck = ""
+        self.answers: dict[str, object] = {
+            "gh api repos/o/x": {"default_branch": "main"},
+            "gh api repos/o/x/rulesets": [{"name": "legacy", "id": 1}],
+            "gh api repos/o/x/rulesets/1": {},
+            "gh api repos/o/x/dependabot/secrets": {"secrets": []},
+            "gh api repos/o/x/commits/main/check-runs --paginate": {
+                "check_runs": [{"name": "Lint"}]
+            },
+        }
+
+    def __call__(self, cmd, *, timeout, **_):
+        text = shlex.join(cmd)
+        if text == self.stuck:
+            time_out(cmd, timeout=timeout)
+        answer = self.answers.get(text)
+        return subprocess.CompletedProcess(cmd, 0, "" if answer is None else json.dumps(answer), "")
+
+
+@pytest.fixture
+def commands(tmp_path, monkeypatch):
+    fake = FakeCommands()
+    monkeypatch.setattr(timed_run, "run", fake)
+    return fake
+
+
+@pytest.fixture
+def scratch_repo(tmp_path, monkeypatch):
+    """(files it has now, what github-standard.json says, run init.py on it,
+    github-standard.py's stubbed exit codes)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.13"\n')
+    config = tmp_path / "github-standard.json"
+    config.write_text('{"org": "o", "repos": {\n}}\n')
+    monkeypatch.setattr(init, "CONFIG_PATH", config)
+    delegated: list[str] = []
+    monkeypatch.setattr(init, "apply_github_standard", lambda repo: delegated.append(repo) or 0)
+
+    def run(*flags: str) -> int:
+        monkeypatch.setattr("sys.argv", ["init.py", "x", "--path", str(repo), *flags])
+        return init.main()
+
+    return repo, config, delegated, run
+
+
+@pytest.mark.parametrize(
+    "stuck",
+    [
+        "git status --porcelain",  # empty output would read as a clean checkout
+        "git merge-base --is-ancestor HEAD origin/main",
+        "git ls-remote origin refs/heads/main",
+        "gh auth status",
+        "gh api repos/o/x",  # would assume `main`
+        "gh api repos/o/x/rulesets",  # would skip the duplicate-ruleset guard
+        "gh api repos/o/x/rulesets/1",
+    ],
+)
+def test_a_stuck_preflight_call_stops_before_anything_is_written(
+    commands, scratch_repo, capsys, stuck
+):
+    repo, config, delegated, run = scratch_repo
+    commands.stuck = stuck
+
+    assert run("--apply") == 1
+
+    out = capsys.readouterr().out
+    assert f"`{stuck}` timed out after 60s" in out
+    assert "nothing was written" in out
+    assert [p.name for p in repo.iterdir()] == ["pyproject.toml"]
+    assert config.read_text() == '{"org": "o", "repos": {\n}}\n'
+    assert delegated == []
+
+
+@pytest.mark.parametrize("delegate_code", [0, 1])
+def test_a_stuck_checklist_read_keeps_the_bootstrap_and_the_rest_of_the_checklist(
+    commands, scratch_repo, monkeypatch, capsys, delegate_code
+):
+    repo, config, _, run = scratch_repo
+    monkeypatch.setattr(init, "apply_github_standard", lambda repo: delegate_code)
+    commands.stuck = "gh api repos/o/x/dependabot/secrets"
+
+    assert run("--apply") == 1
+
+    assert (repo / CI).is_file()
+    assert '"x":' in config.read_text()
+    out = capsys.readouterr().out
+    assert "Couldn't read the Dependabot secrets" in out
+    assert "secrets not set" not in out  # it doesn't know
+    assert "Run `pre-commit install`" in out
+    assert "nothing was written" not in out
+
+
+def test_a_bootstrap_with_no_stuck_call_succeeds(commands, scratch_repo):
+    _, _, delegated, run = scratch_repo
+    assert run("--apply") == 0
+    assert delegated == ["x"]
+
+
+@pytest.mark.parametrize(
+    "stuck",
+    [
+        "gh auth status",
+        "gh api repos/o/x",
+        "gh api repos/o/x/commits/main/check-runs --paginate",  # not "has CI ever run?"
+        # not "no aggregate job"
+        "gh api 'repos/o/x/contents/.github/workflows/ci.yml?ref=main'",
+    ],
+)
+def test_checks_mode_stops_on_a_stuck_call_instead_of_answering(
+    commands, scratch_repo, capsys, stuck
+):
+    _, config, _, run = scratch_repo
+    config.write_text('{"org": "o", "repos": {"x": {}}}')
+    commands.stuck = stuck
+
+    assert run("--checks") == 1
+
+    out = capsys.readouterr().out
+    assert "timed out after 60s" in out
+    assert "aggregate" not in out
+    assert "ever run" not in out
+
+
+# ── Ctrl-C while github-standard.py runs ──────────────────────────────────────
+
+# Each script sets the handler itself: a shell starts background jobs with SIGINT
+# ignored, and that would be inherited all the way down.
+_PRELUDE = f"""\
+import os, pathlib, signal, sys, time
+sys.path.insert(0, {str(REPO_ROOT)!r})
+signal.signal(signal.SIGINT, signal.default_int_handler)
+import timed_run
+"""
+_RUN_INIT = f"""{_PRELUDE}
+import init
+init.REPO_ROOT = pathlib.Path.cwd()
+timed_run.STOP_GRACE = float(sys.argv[1])
+init.apply_github_standard("x")
+"""
+# Stands in for github-standard.py with a `gh` call in flight. `gh` doesn't end on
+# SIGTERM, so stopping it always takes longer than the 0.25 s subprocess.run allows.
+_DELEGATE = f"""{_PRELUDE}
+timed_run.STOP_GRACE = float(pathlib.Path("child-grace").read_text())
+gh = "trap 'touch asked-to-stop' TERM; echo $$ > new; mv new gh-pid; while :; do sleep 0.1; done"
+try:
+    timed_run.run(["sh", "-c", gh], timeout=60)
+finally:
+    time.sleep(0.5)
+    pathlib.Path("cleaned-up").touch()
+"""
+_STUCK_DELEGATE = f"""{_PRELUDE}
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+pathlib.Path("new").write_text(str(os.getpid()))
+pathlib.Path("new").rename("gh-pid")
+time.sleep(60)
+"""
+
+
+def _wait_until(condition) -> bool:
+    deadline = time.monotonic() + 20
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return condition()
+
+
+def _gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@pytest.fixture
+def delegating(tmp_path):
+    """Starts init.py's delegate call in a process group of its own, as in a terminal,
+    and returns it once the stand-in for `gh` runs. The group gets every Ctrl-C."""
+    started = []
+
+    def start(delegate: str, *, grace: float, child_grace: float) -> subprocess.Popen[str]:
+        script = tmp_path / "github-standard.py"
+        script.write_text(f"#!{sys.executable}\n{delegate}")
+        script.chmod(0o755)
+        (tmp_path / "child-grace").write_text(str(child_grace))
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _RUN_INIT, str(grace)],
+            cwd=tmp_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        started.append(proc)
+        assert _wait_until((tmp_path / "gh-pid").exists)
+        return proc
+
+    yield start
+    for proc in started:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(int((tmp_path / "gh-pid").read_text()), signal.SIGKILL)
+
+
+def test_ctrl_c_lets_github_standard_stop_its_own_gh_first(delegating, tmp_path):
+    proc = delegating(_DELEGATE, grace=5, child_grace=1)
+
+    os.killpg(proc.pid, signal.SIGINT)
+    proc.communicate(timeout=30)
+
+    assert proc.returncode == -signal.SIGINT  # still an interrupt for whoever ran it
+    assert (tmp_path / "cleaned-up").exists()
+    assert _wait_until(lambda: _gone(int((tmp_path / "gh-pid").read_text())))
+
+
+def test_a_second_ctrl_c_stops_gh_at_once_and_still_leaves_no_orphan(delegating, tmp_path):
+    proc = delegating(_DELEGATE, grace=20, child_grace=60)  # one Ctrl-C would take 60 s
+    os.killpg(proc.pid, signal.SIGINT)
+    assert _wait_until((tmp_path / "asked-to-stop").exists)
+
+    os.killpg(proc.pid, signal.SIGINT)
+    proc.communicate(timeout=30)
+
+    assert proc.returncode == -signal.SIGINT
+    assert (tmp_path / "cleaned-up").exists()
+    assert _wait_until(lambda: _gone(int((tmp_path / "gh-pid").read_text())))
+
+
+def test_ctrl_c_does_not_wait_forever_for_a_stuck_github_standard(delegating, tmp_path):
+    proc = delegating(_STUCK_DELEGATE, grace=0.2, child_grace=0)
+
+    os.killpg(proc.pid, signal.SIGINT)
+    out, _ = proc.communicate(timeout=30)
+
+    assert proc.returncode == -signal.SIGINT
+    assert "a gh call it started may still be running" in out
+    assert _wait_until(lambda: _gone(int((tmp_path / "gh-pid").read_text())))
+
+
+def test_a_failed_remote_check_is_a_warning_with_gits_reason(checkout, capsys):
+    """git has no terminal here, so a passphrase or host-key prompt fails instead."""
+    _git(checkout, "remote", "add", "origin", str(checkout / "nowhere"))
+
+    init.check_template_checkout(checkout, apply=True)  # doesn't stop the run
+
+    out = capsys.readouterr().out
+    assert "Couldn't check this dev-standards checkout against the remote main" in out
+    assert "does not appear to be a git repository" in out

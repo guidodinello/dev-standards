@@ -21,11 +21,16 @@ from conftest import (
     edit_template,
     git,
     rendered,
+    time_out,
 )
 
 import sync
 import sync_pr
-from sync_pr import SCRATCH_BRANCH, SYNC_BRANCH, GitHubError
+import timed_run
+from sync_pr import SCRATCH_BRANCH, SYNC_BRANCH, GitHubError, GitHubTimeout
+
+# The real seams, taken before conftest's autouse guard replaces them.
+REAL_GITHUB, REAL_TOKEN_SCOPES = sync_pr.github, sync_pr.token_scopes
 
 
 @pytest.fixture
@@ -423,13 +428,8 @@ def test_a_declined_older_sync_does_not_block_a_newer_template_commit(
     assert "apply: opened PR" in out
 
 
-def test_a_failure_in_one_repo_does_not_stop_the_others(
-    onboarded, origins, fake, config, capsys, tmp_path
-):
-    template, origin = onboarded
-    (tmp_path / "healthy").mkdir()
-    git(tmp_path / "healthy", "clone", "-q", str(origin), ".")
-    origins["healthy"] = tmp_path / "healthy"
+def test_a_failure_in_one_repo_does_not_stop_the_others(onboarded, healthy, fake, config, capsys):
+    template, _ = onboarded
     edit_template(template, ZIZMOR, ZIZMOR_NEXT)
     fake.fail_commit_for.add("repo")
 
@@ -555,3 +555,241 @@ def test_the_rendered_pre_commit_config_fails_on_conflict_markers_anywhere():
     config = rendered()[".pre-commit-config.yaml"]
     hook = config[config.index("- id: check-merge-conflict") :].split("\n- ")[0]
     assert "args: [--assume-in-merge]" in hook  # outside a git merge it checks nothing
+
+
+# ── a call that times out: applied on GitHub, but the answer never arrives ──
+
+
+def assert_unknown_outcome(code, out, fake, lost):
+    """The run says it doesn't know, and nothing was written after the lost call."""
+    assert code == 1
+    assert "apply: failed: GitHubTimeout: " in out
+    assert "the outcome is unknown" in out
+    method, path, payload = fake.writes[-1]
+    assert method == lost[0]
+    assert lost[1] in f"{path} {json.dumps(payload)}"
+
+
+@pytest.mark.parametrize(
+    ("lost", "commits_by_the_rerun"),
+    [
+        pytest.param(("POST", f'"ref": "refs/heads/{SCRATCH_BRANCH}"'), 1, id="scratch-ref"),
+        pytest.param(("POST", "createCommitOnBranch"), 1, id="commit"),
+        pytest.param(("POST", f'"ref": "refs/heads/{SYNC_BRANCH}"'), 0, id="sync-branch"),
+        pytest.param(("POST", f'"head": "{SYNC_BRANCH}"'), 0, id="open-pr"),
+    ],
+)
+def test_a_rerun_finishes_a_first_sync_whose_write_timed_out(
+    onboarded, fake, config, capsys, lost, commits_by_the_rerun
+):
+    template, origin = onboarded
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+    fake.time_out_once.add(lost)
+    code, out = apply(config("repo"), capsys)
+    assert_unknown_outcome(code, out, fake, lost)
+    commits_before = len(fake.commits)
+
+    code, out = apply(config("repo"), capsys)
+
+    assert code == 0
+    assert the_pr(fake)["state"] == "open"
+    assert len(fake.commits) == commits_before + commits_by_the_rerun
+    assert fake.head("repo")["parents"] == [git(origin, "rev-parse", "HEAD")]
+
+
+def test_a_timed_out_draft_never_falls_back_to_a_second_pr(onboarded, fake, config, capsys):
+    template, origin = onboarded
+    edit(origin, CI, "--format=github .github", "--format=plain .github", "local edit")
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+    lost = ("POST", '"draft": true')
+    fake.time_out_once.add(lost)
+
+    code, out = apply(config("repo"), capsys)
+
+    assert_unknown_outcome(code, out, fake, lost)
+    assert apply(config("repo"), capsys)[0] == 0
+    assert the_pr(fake)["draft"]
+
+
+def test_a_rerun_finishes_a_pr_edit_that_timed_out(onboarded, fake, config, capsys):
+    template, _ = onboarded
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+    apply(config("repo"), capsys)
+    edit_template(template, CACHE_PIN, CACHE_PIN_C)
+    lost = ("PATCH", "/pulls/1")
+    fake.time_out_once.add(lost)
+    code, out = apply(config("repo"), capsys)
+    assert_unknown_outcome(code, out, fake, lost)
+    writes_before = len(fake.writes)
+
+    code, out = apply(config("repo"), capsys)
+
+    assert code == 0
+    assert "already up to date" in out  # it had been applied
+    assert len(fake.writes) == writes_before
+
+
+def test_a_rerun_corrects_the_pr_after_moving_its_branch_timed_out(onboarded, fake, config, capsys):
+    """The PR shows the new content under the old title until then."""
+    template, _ = onboarded
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+    apply(config("repo"), capsys)
+    edit_template(template, CACHE_PIN, CACHE_PIN_C)
+    new_commit = git(template, "rev-parse", "--short", "HEAD")
+    lost = ("PATCH", f"/git/refs/heads/{SYNC_BRANCH} ")
+    fake.time_out_once.add(lost)
+    code, out = apply(config("repo"), capsys)
+    assert_unknown_outcome(code, out, fake, lost)
+    assert not the_pr(fake)["title"].endswith(new_commit)
+    commits_before = len(fake.commits)
+
+    code, _ = apply(config("repo"), capsys)
+
+    assert code == 0
+    assert the_pr(fake)["title"].endswith(new_commit)
+    assert new_commit in the_pr(fake)["body"]
+    assert len(fake.commits) == commits_before
+
+
+def test_a_rerun_finishes_an_undraft_that_timed_out(onboarded, fake, config, capsys):
+    template, origin = onboarded
+    edit(origin, CI, "--format=github .github", "--format=plain .github", "local edit")
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+    apply(config("repo"), capsys)
+    edit(origin, CI, "--format=plain .github", "--format=github .github", "edit reverted")
+    lost = ("POST", "markPullRequestReadyForReview")
+    fake.time_out_once.add(lost)
+    code, out = apply(config("repo"), capsys)
+    assert_unknown_outcome(code, out, fake, lost)
+
+    code, _ = apply(config("repo"), capsys)
+
+    assert code == 0
+    assert not the_pr(fake)["draft"]
+    assert "### Conflicts" not in the_pr(fake)["body"]
+
+
+@pytest.mark.parametrize("pr_exists", [False, True])
+def test_turning_auto_merge_on_that_times_out_fails_with_the_pr_url(
+    onboarded, fake, config, capsys, pr_exists
+):
+    template, _ = onboarded
+    if pr_exists:
+        fake.refuse_graphql.add("enablePullRequestAutoMerge")
+        edit_template(template, CACHE_PIN, CACHE_PIN_B)
+        apply(config("repo"), capsys)
+        fake.refuse_graphql.clear()
+        edit_template(template, CACHE_PIN_B, CACHE_PIN_C)
+    else:
+        edit_template(template, CACHE_PIN, CACHE_PIN_C)
+    new_commit = git(template, "rev-parse", "--short", "HEAD")
+    lost = ("POST", "enablePullRequestAutoMerge")
+    fake.time_out_once.add(lost)
+
+    code, out = apply(config("repo"), capsys)
+
+    assert_unknown_outcome(code, out, fake, lost)
+    assert the_pr(fake)["html_url"] in out
+    assert the_pr(fake)["title"].endswith(new_commit)  # the last step: the rest is done
+    code, out = apply(config("repo"), capsys)
+    assert code == 0
+    assert "auto-merge on)" in out
+
+
+def test_a_timed_out_scratch_cleanup_is_a_note_not_a_failure(onboarded, fake, config, capsys):
+    template, _ = onboarded
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+    fake.time_out_once.add(("DELETE", SCRATCH_BRANCH))
+
+    code, out = apply(config("repo"), capsys)
+
+    assert code == 0
+    assert "apply: opened PR" in out
+    assert f"deleting the scratch branch {SCRATCH_BRANCH} timed out" in out
+
+
+@pytest.fixture
+def auto_merge_left_on(onboarded, healthy, fake, config, capsys):
+    """`repo` has an open pin-only PR with auto-merge on, and the template has since
+    changed beyond pins, so it must go off before the new content lands on the PR."""
+    template, _ = onboarded
+    edit_template(template, CACHE_PIN, CACHE_PIN_C)
+    apply(config("repo"), capsys)
+    assert the_pr(fake)["auto_merge"] is not None
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+
+
+@pytest.mark.parametrize("failure", ["refused", "timed-out"])
+def test_the_branch_does_not_move_unless_auto_merge_was_turned_off(
+    auto_merge_left_on, fake, config, capsys, failure
+):
+    if failure == "refused":
+        fake.refuse_graphql.add("disablePullRequestAutoMerge")
+    else:
+        fake.time_out_once.add(("POST", "disablePullRequestAutoMerge"))
+    pr_before = {key: the_pr(fake)[key] for key in ("title", "body")}
+    head_before = fake.refs[("repo", SYNC_BRANCH)]
+    writes_before = len(fake.writes)
+
+    code, out = apply(config("repo", "healthy"), capsys)
+
+    assert code == 1
+    assert "apply: failed: GitHubError: couldn't turn auto-merge off on " in out
+    assert the_pr(fake)["html_url"] in out
+    assert "the branch was not moved" in out
+    assert fake.refs[("repo", SYNC_BRANCH)] == head_before
+    assert {key: the_pr(fake)[key] for key in pr_before} == pr_before
+    to_repo = [c for c in fake.writes[writes_before:] if "org/healthy" not in f"{c[1]} {c[2]}"]
+    assert len(to_repo) == 1  # the attempt itself: no commit, no scratch branch
+    assert len(fake.pulls["healthy"]) == 1
+
+
+def test_a_rerun_finishes_after_turning_auto_merge_off_timed_out(
+    auto_merge_left_on, fake, config, capsys
+):
+    fake.time_out_once.add(("POST", "disablePullRequestAutoMerge"))
+    title_before = the_pr(fake)["title"]
+    head_before = fake.refs[("repo", SYNC_BRANCH)]
+    assert apply(config("repo"), capsys)[0] == 1
+
+    code, out = apply(config("repo"), capsys)
+
+    assert code == 0
+    assert "apply: updated PR" in out
+    assert the_pr(fake)["auto_merge"] is None
+    assert the_pr(fake)["title"] != title_before
+    assert fake.refs[("repo", SYNC_BRANCH)] != head_before
+
+
+def test_auto_merge_is_turned_off_even_when_the_branch_is_current(onboarded, fake, config, capsys):
+    template, _ = onboarded
+    edit_template(template, ZIZMOR, ZIZMOR_NEXT)
+    apply(config("repo"), capsys)
+    the_pr(fake)["auto_merge"] = {"merge_method": "squash"}
+
+    code, out = apply(config("repo"), capsys)
+
+    assert code == 0
+    assert the_pr(fake)["auto_merge"] is None
+    assert "already up to date" in out
+    assert "auto-merge off (no longer pin-only)" in out
+
+
+@pytest.fixture
+def stuck_gh(monkeypatch):
+    monkeypatch.setattr(timed_run, "run", time_out)
+    monkeypatch.setattr(sync_pr, "github", REAL_GITHUB)
+    monkeypatch.setattr(sync_pr, "token_scopes", REAL_TOKEN_SCOPES)
+
+
+def test_a_stuck_gh_api_call_is_a_timeout_without_a_status(stuck_gh):
+    with pytest.raises(GitHubTimeout, match="PATCH repos/o/r timed out.*outcome is unknown") as e:
+        sync_pr.github("PATCH", "repos/o/r", {})
+    assert e.value.status is None  # never a 404 or a 422
+
+
+def test_apply_stops_when_the_scope_check_times_out(stuck_gh, config, capsys):
+    assert sync.main(["--apply", "--config", config("repo")]) == 1
+    err = capsys.readouterr().err
+    assert "couldn't read gh's token scopes: `gh api -i user` timed out" in err
+    assert "Stopping before any write" in err

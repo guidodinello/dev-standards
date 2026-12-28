@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 import pytest
-from conftest import CI, ZIZMOR, ZIZMOR_NEXT, commit_all, edit_template, git
+from conftest import CI, ZIZMOR, ZIZMOR_NEXT, commit_all, edit_template, fail_with, git, time_out
 
 import sync
 import sync_adopt
@@ -333,3 +333,20 @@ def test_the_first_sync_never_adds_a_changelog_the_repo_lacks(legacy, tmp_path):
     assert adoption.preview.status is Status.CLEAN
     assert "CHANGELOG.md" not in [path for path, _ in adoption.preview.changes]
     assert not (tmp_path / "work" / "repo" / "CHANGELOG.md").exists()
+
+
+@pytest.mark.parametrize("command", ["--filter=blob:none", "git ls-tree", "git clone -q"])
+@pytest.mark.parametrize(
+    ("instead", "reason"),
+    [(time_out, "s: connecting to host"), (fail_with("no route"), "no route")],
+)
+def test_a_stuck_or_refused_clone_is_an_error_with_its_reason(
+    legacy, on_command, config, capsys, command, instead, reason
+):
+    on_command(command, instead)
+
+    assert sync.main(["adopt", "repo", "--config", config()]) == 1
+
+    out = capsys.readouterr().out
+    assert "[error] repo: " in out
+    assert out.rstrip().endswith(reason)
