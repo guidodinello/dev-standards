@@ -99,6 +99,13 @@ not built yet (decision 2).
    name is pinned at two versions in the template or the repo, or a version can't
    be compared. A name the repo no longer pins is left alone. A sync PR opened as a
    draft whose rerun comes out clean is marked ready for review.
+
+   Extended (2026-12-31), same level. The template renaming the `ruff` hook to
+   `ruff-check` counts as part of a pin-only change: many repos had renamed it by
+   hand, and Copier's merge listed the hook twice in those that had also reordered
+   or reindented it. A repo keeps its own file; one still on `ruff` gets the new id in
+   a normal PR, without auto-merge. It stays a conflict unless the repo then has
+   exactly one `ruff-check` hook.
 2. **Onboarding existing repos.** Decided (2026-11-25). Write `.copier-answers.yml` from `init.py`'s
    detection. Set `_commit` to the dev-standards commit whose render differs
    least from the repo's current files. Commit only that file, then run a normal

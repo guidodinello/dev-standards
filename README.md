@@ -54,6 +54,8 @@ record a template commit the remote doesn't have); a dry run only warns. It also
 when the checkout is behind the remote, or when it can't tell because `git ls-remote`
 failed (it can't prompt either: see "git can't prompt" under § Syncing template changes).
 `--render-to` renders whatever is checked out.
+It warns, without changing anything, when the project's ruff config sets `select`:
+that replaces ruff's default checks, and `extend-select` adds to them.
 A `gh` or `git` call that gets stuck is ended after 60 s: before the first write it stops
 the run with nothing written, and `--checks` stops the same way instead of guessing. In
 the follow-up checklist, which runs after the writes, it is reported, the rest of the

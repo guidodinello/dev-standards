@@ -136,7 +136,7 @@ def token_scopes() -> set[str]:
         raise GitHubTimeout(f"couldn't read gh's token scopes: {e}") from e
     if proc.returncode != 0:
         raise GitHubError(None, f"couldn't read gh's token scopes: {proc.stderr.strip()}")
-    match = re.search(r"^x-oauth-scopes:(.*)$", proc.stdout, re.M | re.I)
+    match = re.search(r"^x-oauth-scopes:(.*)$", proc.stdout, re.MULTILINE | re.IGNORECASE)
     if match is None:
         raise GitHubError(
             None,
@@ -219,7 +219,7 @@ def _commit_files_digest(files: list[dict[str, Any]]) -> str:
 
 
 def _trailers(message: str) -> dict[str, str]:
-    return dict(re.findall(r"^([A-Za-z-]+): *(.+)$", message, re.M))
+    return dict(re.findall(r"^([A-Za-z-]+): *(.+)$", message, re.MULTILINE))
 
 
 def commit_message(result: Result, text: PrText) -> tuple[str, str]:
@@ -289,35 +289,45 @@ def pr_body(result: Result) -> str:
     if result.pin_only:
         lines += [
             "",
-            "Pin bumps only, so `sync.py` turned on auto-merge: it squash-merges once the "
-            "required checks pass.",
+            (
+                "Pin bumps only, so `sync.py` turned on auto-merge: it squash-merges once the "
+                "required checks pass."
+            ),
         ]
     if result.conflicted_files:
         lines += [
             "",
             "### Conflicts to resolve — do not merge as is",
-            "Copier left inline conflict markers (`<<<<<<< before updating` … "
-            "`>>>>>>> after updating`) in:",
+            (
+                "Copier left inline conflict markers (`<<<<<<< before updating` … "
+                "`>>>>>>> after updating`) in:"
+            ),
             *(f"- `{path}`" for path in result.conflicted_files),
             "",
-            "Resolve them on this branch; CI (pre-commit's `check-merge-conflict`) fails "
-            "while the markers remain.",
+            (
+                "Resolve them on this branch; CI (pre-commit's `check-merge-conflict`) fails "
+                "while the markers remain."
+            ),
         ]
     if result.missing_files:
         lines += [
             "",
             "### Template files this repo doesn't have",
-            "The template renders these for this repo, but they're missing. A sync never "
-            "adds them back (Copier reads a missing file as deleted on purpose): add them "
-            "by hand, or skip them on purpose.",
+            (
+                "The template renders these for this repo, but they're missing. A sync never "
+                "adds them back (Copier reads a missing file as deleted on purpose): add them "
+                "by hand, or skip them on purpose."
+            ),
             *(f"- `{path}`" for path in result.missing_files),
         ]
     lines += [
         "",
         "---",
-        f"Re-running `sync.py --apply` rebuilds `{SYNC_BRANCH}` on the current default "
-        "branch, unless it has a commit `sync.py` didn't make (e.g. a conflict fix): "
-        "then this PR is left alone.",
+        (
+            f"Re-running `sync.py --apply` rebuilds `{SYNC_BRANCH}` on the current default "
+            "branch, unless it has a commit `sync.py` didn't make (e.g. a conflict fix): "
+            "then this PR is left alone."
+        ),
     ]
     return "\n".join(lines) + "\n"
 

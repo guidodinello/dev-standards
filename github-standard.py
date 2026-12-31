@@ -568,7 +568,7 @@ def main() -> int:
             log_warn(f"{repo} — {e}, skipping rest of this repo")
         # The per-repo boundary, as in sync.sync_repo: one repo's failure must not stop
         # the others. Ctrl-C isn't an Exception, so it still stops the run.
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - per-repo boundary, reported below
             any_failed = True
             log_warn(f"{repo} — {type(e).__name__}: {e}, skipping rest of this repo")
 

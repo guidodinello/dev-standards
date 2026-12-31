@@ -362,21 +362,21 @@ def test_dry_run_from_a_dirty_checkout_succeeds_and_writes_nothing(bootstrap, ca
 
 
 def test_bootstrap_of_a_non_python_repo_fails_cleanly(bootstrap, capsys):
-    repo, config, run = bootstrap
+    repo, _config, run = bootstrap
     (repo / "pyproject.toml").unlink()
     assert run() == 1
     assert "has no pyproject.toml" in capsys.readouterr().out
 
 
 def test_bootstrap_suggests_the_python_flag_when_it_cannot_detect_one(bootstrap, capsys):
-    repo, config, run = bootstrap
+    repo, _config, run = bootstrap
     (repo / "pyproject.toml").write_text('[project]\nrequires-python = "<4"\n')
     assert run() == 1
     assert "lower-bound clause in requires-python='<4'. Pass --python." in capsys.readouterr().out
 
 
 def test_apply_from_a_dirty_checkout_refuses_before_writing(bootstrap):
-    repo, config, run = bootstrap
+    repo, _config, run = bootstrap
     with pytest.raises(SystemExit):
         run("--apply")
     assert sorted(p.name for p in repo.iterdir()) == ["pyproject.toml"]
@@ -398,6 +398,98 @@ def test_render_to_writes_every_file(tmp_path, monkeypatch):
     assert written == set(rendered(release=True))
     assert 'python-version: "3.12"' in (out / CI).read_text()
     assert yaml.safe_load((out / ANSWERS).read_text())["python_version"] == "3.12"
+
+
+# ── a ruff config that sets `select` ─────────────────────────────────────────
+
+PROJECT = '[project]\nrequires-python = ">=3.13"\n'
+SELECT_ADVICE = "replaces ruff's default checks. Use `extend-select` to add to them."
+
+
+@pytest.fixture
+def run_on(tmp_path, monkeypatch, capsys):
+    """init.main() on a project holding `files` (path -> text, or None for a directory;
+    a pyproject.toml text is appended to a valid one), with nothing rendered. Returns
+    (exit code, output, the project's files after the run)."""
+    monkeypatch.setattr(init, "render", lambda *args, **kwargs: {})
+
+    def run(files: dict[str, str | None]) -> tuple[int, str, dict[str, str]]:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        files = {**files, "pyproject.toml": PROJECT + files.get("pyproject.toml", "")}
+        for name, text in files.items():
+            if text is None:
+                (repo / name).mkdir()
+            else:
+                (repo / name).write_text(text)
+        argv = ["init.py", "x", "--path", str(repo), "--render-to", str(tmp_path / "out")]
+        monkeypatch.setattr("sys.argv", argv)
+        code = init.main()
+        after = {path.name: path.read_text() for path in repo.iterdir() if path.is_file()}
+        # A warning only: the project is never changed.
+        assert after == {name: text for name, text in files.items() if text is not None}
+        return code, capsys.readouterr().out, after
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("files", "named"),
+    [
+        pytest.param(
+            {"pyproject.toml": '[tool.ruff.lint]\nselect = ["E"]\n'}, "pyproject.toml", id="lint"
+        ),
+        pytest.param(
+            {"pyproject.toml": '[tool.ruff]\nselect = ["E"]\n'}, "pyproject.toml", id="top-level"
+        ),
+        pytest.param({"ruff.toml": '[lint]\nselect = ["E"]\n'}, "ruff.toml", id="ruff-toml"),
+        pytest.param({"ruff.toml": 'select = ["E"]\n'}, "ruff.toml", id="ruff-toml-top-level"),
+        pytest.param({".ruff.toml": '[lint]\nselect = ["E"]\n'}, ".ruff.toml", id="dot-ruff-toml"),
+        pytest.param({"ruff.toml": "[lint]\nselect = []\n"}, "ruff.toml", id="empty-select"),
+    ],
+)
+def test_a_ruff_select_is_warned_about(run_on, files, named):
+    code, out, _ = run_on(files)
+    assert code == 0
+    assert f"`select` in {named} {SELECT_ADVICE}" in out
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param({}, id="no-ruff-config"),
+        pytest.param(
+            {"pyproject.toml": '[tool.ruff.lint]\nextend-select = ["B"]\n'}, id="extend-select"
+        ),
+        # ruff reads one file: .ruff.toml, then ruff.toml, then pyproject.toml
+        pytest.param(
+            {"ruff.toml": "line-length = 99\n", "pyproject.toml": '[tool.ruff]\nselect = ["E"]\n'},
+            id="ruff-toml-hides-pyproject",
+        ),
+        pytest.param(
+            {".ruff.toml": "line-length = 99\n", "ruff.toml": 'select = ["E"]\n'},
+            id="dot-ruff-toml-hides-ruff-toml",
+        ),
+        pytest.param({"pyproject.toml": "[tool]\nruff = 1\n"}, id="ruff-is-not-a-table"),
+    ],
+)
+def test_no_select_warning_when_ruff_reads_none(run_on, files):
+    code, out, _ = run_on(files)
+    assert code == 0
+    assert "`select`" not in out
+
+
+def test_a_malformed_ruff_config_is_reported_and_does_not_fail(run_on):
+    code, out, _ = run_on({"ruff.toml": "[lint\n"})
+    assert code == 0
+    assert "Couldn't check ruff.toml for `select`" in out
+
+
+def test_an_unreadable_ruff_config_is_reported_and_does_not_fail(run_on):
+    """A directory where the file should be: unreadable for any user, root included."""
+    code, out, _ = run_on({"ruff.toml": None})
+    assert code == 0
+    assert "Couldn't check ruff.toml for `select`" in out
 
 
 def test_release_template_is_least_privilege_and_tag_triggered():
