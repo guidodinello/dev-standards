@@ -28,7 +28,9 @@ the template both bumped the same pin, the conflict hunk is resolved to the newe
 version, but only when the two sides differ in nothing but pins (a pre-commit
 `rev`, or a SHA-pinned `uses:` with its `# vX` comment). First, when the template
 changed nothing but pins in a conflicted file, the file is the repo's own with
-those pins bumped (`bump_template_pins`). Anything else, or a version it can't
+those pins bumped (`bump_template_pins`). The template's rename of the `ruff` hook to
+`ruff-check` is applied the same way, to the hook of the astral-sh/ruff-pre-commit entry
+only, since many repos renamed it by hand first. Anything else, or a version it can't
 compare, stays a conflict.
 
 --apply skips `unchanged` and "answers only" repos (no PR for a `_commit` that
@@ -90,6 +92,10 @@ CONFLICT_MID = "======="
 CONFLICT_END = ">>>>>>> after updating"
 
 _SHA = re.compile(r"[0-9a-f]{40}")
+# The template's line for the hook ruff renamed to `ruff-check`. Templates are Jinja
+# source, so they're matched as text; a repo's file is read as YAML.
+_OLD_RUFF_HOOK = re.compile(r"^([ \t]*- id: )ruff(?=[ \t]*(?:#.*)?$)", re.MULTILINE)
+_RUFF_HOOKS_REPO = "https://github.com/astral-sh/ruff-pre-commit"
 
 
 class Status(Enum):
@@ -205,11 +211,60 @@ def _all_pins(text: str, pattern: re.Pattern) -> dict[str, set[str]]:
     return pins
 
 
+def _child(node: yaml.Node | None, key: str) -> yaml.Node | None:
+    if not isinstance(node, yaml.MappingNode):
+        return None
+    return next((value for name, value in node.value if name.value == key), None)
+
+
+def _items(node: yaml.Node | None) -> list[yaml.Node]:
+    return node.value if isinstance(node, yaml.SequenceNode) else []
+
+
+def _rename_in_ruff_entry(config: str) -> str | None:
+    """`config` with the `ruff` hook of its astral-sh/ruff-pre-commit entry renamed to
+    `ruff-check`; hooks under any other `repo` are neither counted nor changed. None
+    unless the official entries hold exactly one of the two ids between them, or when
+    the file isn't YAML. Only the id's own characters change."""
+    try:
+        root = yaml.compose(config, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return None
+    ids = [
+        hook_id
+        for entry in _items(_child(root, "repos"))
+        if getattr(_child(entry, "repo"), "value", None) == _RUFF_HOOKS_REPO
+        for hook in _items(_child(entry, "hooks"))
+        if (hook_id := _child(hook, "id")) is not None and hook_id.value in ("ruff", "ruff-check")
+    ]
+    if len(ids) != 1:
+        return None
+    if ids[0].value == "ruff-check":
+        return config
+    start, end = ids[0].start_mark.index, ids[0].end_mark.index
+    return config[:start] + config[start:end].replace("ruff", "ruff-check") + config[end:]
+
+
+def _rename_ruff_hook(
+    repo_text: str, old_template: str, new_template: str
+) -> tuple[str, str] | None:
+    """(repo_text, old_template) with the `ruff` to `ruff-check` hook rename applied,
+    when the template made it between the two commits; unchanged when it didn't. None
+    when it did and _rename_in_ruff_entry can't apply it to the repo's file."""
+    if not _OLD_RUFF_HOOK.search(old_template) or _OLD_RUFF_HOOK.search(new_template):
+        return repo_text, old_template
+    renamed = _rename_in_ruff_entry(repo_text)
+    if renamed is None:
+        return None
+    return renamed, _OLD_RUFF_HOOK.sub(r"\1ruff-check", old_template)
+
+
 def bump_template_pins(
     repo_text: str, old_template: str, new_template: str
 ) -> tuple[str, list[tuple[str, str, str, str]]] | None:
     """The repo's file with the template's pin bumps applied, when the template
-    changed nothing but pins between the two commits; None to keep Copier's merge.
+    changed nothing but pins (and the `ruff` hook's id) between the two commits; None
+    to keep Copier's merge.
 
     Copier's 3-way text merge misaligns a repo that moved or reshaped template blocks
     (a job kept elsewhere, an extra `setup-uv` step in a job of its own): a one-line
@@ -217,8 +272,13 @@ def bump_template_pins(
     pin-only, the exact merge is the repo's file plus those pins, so take that.
     Only the names the template bumped move, each to the newer version. Fails closed
     (None): a template change beyond pins, a name pinned at two versions in the
-    template or the repo, or a version it can't compare. A name the repo no longer
-    pins is skipped."""
+    template or the repo, a version it can't compare, or a hook rename it can't apply
+    to the repo's file (_rename_ruff_hook). A name the repo no longer pins is
+    skipped."""
+    renamed = _rename_ruff_hook(repo_text, old_template, new_template)
+    if renamed is None:
+        return None
+    repo_text, old_template = renamed
     if sync_pins(old_template, new_template) != old_template:
         return None
     merged = repo_text
@@ -410,7 +470,7 @@ def sync_repo(org: str, repo: str, workdir: Path) -> Result:
     # doesn't have, plumbum's ProcessExecutionError when `_src_path` can't be
     # cloned), so catch any Exception. KeyboardInterrupt and SystemExit aren't
     # Exceptions: Ctrl-C still stops the run.
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - Copier raises unrelated types, see above
         return Result(repo, Status.ERROR, message=failure_message(e))
 
 
@@ -479,7 +539,7 @@ def update_clone(repo: str, dest: Path) -> Result:
 
 
 def _answer(answers_text: str, key: str) -> str:
-    match = re.search(rf"^{re.escape(key)}: *(.+)$", answers_text, re.M)
+    match = re.search(rf"^{re.escape(key)}: *(.+)$", answers_text, re.MULTILINE)
     return match.group(1).strip().strip("'\"") if match else ""
 
 
@@ -688,7 +748,7 @@ def apply(org: str, repo: str, result: Result) -> tuple[str, str]:
     other repos continue (KeyboardInterrupt still stops the run)."""
     try:
         action, detail = sync_pr.apply_repo(org, repo, result)
-    except Exception as e:  # the per-repo boundary, as in sync_repo
+    except Exception as e:  # noqa: BLE001 - the per-repo boundary, as in sync_repo
         return APPLY_FAILED, f"{type(e).__name__}: {e}"
     return action.value, detail
 

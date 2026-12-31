@@ -7,6 +7,7 @@ same shallow, blobless, no-checkout flags, so the probe, the checkout and
 """
 
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -446,14 +447,234 @@ def test_fails_closed(repo, old, new):
     assert sync.bump_template_pins(repo, old, new) is None
 
 
+# ── the `ruff` to `ruff-check` hook rename ──────────────────────────────────
+
+HOOKS = Path(".pre-commit-config.yaml")
+FORMAT_HOOK = "      - id: ruff-format\n"
+ARGS = "        args: [--fix, --exit-non-zero-on-fix]\n"
+OLD_HOOK = "      - id: ruff\n" + ARGS
+NEW_HOOK = "      - id: ruff-check\n" + ARGS
+RUFF = "  - repo: https://github.com/astral-sh/ruff-pre-commit\n"
+LOCAL = "  - repo: local\n"
+# A project's own hook that happens to be called `ruff`: never the template's to rename.
+LOCAL_HOOK = (
+    "  - repo: local\n"
+    "    hooks:\n"
+    "      - id: ruff\n"
+    "        name: ruff\n"
+    "        entry: ruff check\n"
+    "        language: system\n"
+)
+
+
+def hook_ids(text: str) -> list[str]:
+    return sorted(line.split()[-1] for line in text.splitlines() if "- id: ruff" in line)
+
+
+def indented_further(text: str) -> str:
+    """The layout of a project that indents its whole file differently."""
+    widths = {2: 4, 4: 6, 6: 10, 8: 12}
+    new = re.sub(r"^ +", lambda m: " " * widths.get(len(m[0]), len(m[0])), text, flags=re.MULTILINE)
+    assert yaml.safe_load(new) == yaml.safe_load(text)
+    return new
+
+
+@pytest.fixture
+def before_the_rename(tmp_path, origins):
+    """(template, origin): a repo rendered while the template still said `ruff`, and
+    the template then committed with `ruff-check`."""
+    (tmp_path / "template").mkdir()
+    template = copy_template(tmp_path / "template")
+    source = template / "templates" / "copier" / f"{HOOKS}.jinja"
+    renamed = source.read_text()
+    assert FORMAT_HOOK + NEW_HOOK in renamed
+    source.write_text(renamed.replace(NEW_HOOK, OLD_HOOK))
+    git(template, "init", "-q")
+    commit_all(template, "before the rename")
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init", "-q")
+    git(origin, "config", "uploadpack.allowFilter", "true")
+    run_copy(str(template), origin, defaults=True, quiet=True)
+    commit_all(origin, "render")
+    origins["repo"] = origin
+    source.write_text(renamed)
+    commit_all(template, "rename the hook")
+    return template, origin
+
+
+@pytest.mark.parametrize(
+    "by_hand",
+    [
+        pytest.param(lambda t: t.replace(OLD_HOOK, NEW_HOOK), id="renamed"),
+        pytest.param(
+            lambda t: t.replace(FORMAT_HOOK + OLD_HOOK, NEW_HOOK + FORMAT_HOOK),
+            id="renamed-and-reordered",
+        ),
+        pytest.param(
+            lambda t: indented_further(t.replace(OLD_HOOK, NEW_HOOK)),
+            id="renamed-and-reindented",
+        ),
+    ],
+)
+def test_a_repo_that_renamed_the_hook_itself_keeps_its_file(before_the_rename, tmp_path, by_hand):
+    _, origin = before_the_rename
+    path = origin / HOOKS
+    own = by_hand(path.read_text())
+    assert own != path.read_text()
+    path.write_text(own)
+    commit_all(origin, "rename the hook by hand")
+
+    result = run(tmp_path)
+
+    assert result.status is Status.CLEAN
+    assert result.answers_only
+    assert (tmp_path / "work" / "repo" / HOOKS).read_text() == own
+
+
+def test_a_repo_still_on_the_old_id_is_renamed_in_its_own_order(before_the_rename, tmp_path):
+    _, origin = before_the_rename
+    edit(origin, HOOKS, FORMAT_HOOK + OLD_HOOK, OLD_HOOK + FORMAT_HOOK, "reorder")
+
+    result = run(tmp_path)
+
+    assert result.status is Status.CLEAN
+    assert not result.pin_only  # a renamed hook is reviewed, not auto-merged
+    text = (tmp_path / "work" / "repo" / HOOKS).read_text()
+    assert NEW_HOOK + FORMAT_HOOK in text
+    assert hook_ids(text) == ["ruff-check", "ruff-format"]
+
+
+def test_the_rename_with_another_template_change_keeps_copiers_conflict(
+    before_the_rename, tmp_path
+):
+    template, origin = before_the_rename
+    edit(origin, HOOKS, FORMAT_HOOK + OLD_HOOK, NEW_HOOK + FORMAT_HOOK, "rename and reorder")
+    source = Path("templates/copier") / f"{HOOKS}.jinja"
+    edit(template, source, ARGS, "        args: [--fix]\n", "change the args too")
+
+    result = run(tmp_path)
+
+    assert result.status is Status.CONFLICTS
+    assert result.conflicted_files == (str(HOOKS),)
+
+
+def test_a_repos_own_ruff_hook_is_not_renamed(before_the_rename, tmp_path):
+    _, origin = before_the_rename
+    path = origin / HOOKS
+    text = path.read_text()
+    assert FORMAT_HOOK + OLD_HOOK in text
+    own = text.replace(FORMAT_HOOK + OLD_HOOK, OLD_HOOK + FORMAT_HOOK) + "\n" + LOCAL_HOOK
+    path.write_text(own)
+    commit_all(origin, "reorder, and a local ruff hook")
+
+    result = run(tmp_path)
+
+    assert result.status is Status.CLEAN
+    assert (tmp_path / "work" / "repo" / HOOKS).read_text() == own.replace(
+        OLD_HOOK + FORMAT_HOOK, NEW_HOOK + FORMAT_HOOK
+    )
+
+
+def test_a_repo_with_only_its_own_ruff_hook_keeps_copiers_merge(before_the_rename, tmp_path):
+    _, origin = before_the_rename
+    path = origin / HOOKS
+    text = path.read_text()
+    official = text[text.index(RUFF) :]
+    path.write_text(text.replace(official, LOCAL_HOOK))
+    commit_all(origin, "a local ruff hook instead of the official one")
+
+    result = run(tmp_path)
+
+    assert result.status is Status.CONFLICTS
+    merged = (tmp_path / "work" / "repo" / HOOKS).read_text()
+    ours = merged.split(sync.CONFLICT_START)[1].split(sync.CONFLICT_MID)[0]
+    assert LOCAL_HOOK.removeprefix(LOCAL + "    hooks:\n") in ours  # untouched
+
+
+def hooks(*ids: str) -> str:
+    return "".join(f"      - id: {hook}\n" for hook in ids)
+
+
+def entry(repo_line: str, *ids: str) -> str:
+    return repo_line + "    hooks:\n" + hooks(*ids)
+
+
+def pre_commit_config(*entries: str) -> str:
+    return "repos:\n" + "".join(entries)
+
+
+def bump_over_the_rename(repo: str):
+    old = pre_commit_config(entry(RUFF, "ruff-format", "ruff"))
+    new = pre_commit_config(entry(RUFF, "ruff-format", "ruff-check"))
+    return sync.bump_template_pins(repo, old, new)
+
+
+@pytest.mark.parametrize(
+    "repo",
+    [
+        pytest.param(pre_commit_config(entry(RUFF, "ruff-check", "ruff")), id="has-both-ids"),
+        pytest.param(pre_commit_config(entry(RUFF, "ruff-format")), id="has-neither"),
+        pytest.param(pre_commit_config(entry(LOCAL, "ruff")), id="only-a-local-ruff"),
+        pytest.param(pre_commit_config(entry(LOCAL, "ruff-check")), id="only-a-local-ruff-check"),
+        pytest.param(hooks("ruff"), id="no-entry-to-tell-by"),
+        pytest.param("repos: [\n", id="not-yaml"),
+    ],
+)
+def test_a_rename_with_no_single_official_hook_keeps_copiers_merge(repo):
+    assert bump_over_the_rename(repo) is None
+
+
+@pytest.mark.parametrize("local_id", ["ruff", "ruff-check"])
+def test_the_rename_stays_inside_the_official_entry(local_id):
+    local = entry(LOCAL, local_id)
+    merged, _ = bump_over_the_rename(pre_commit_config(local, entry(RUFF, "ruff"), local))
+    assert merged == pre_commit_config(local, entry(RUFF, "ruff-check"), local)
+
+
+@pytest.mark.parametrize(
+    ("written", "renamed"),
+    [
+        pytest.param("    hooks: [{id: ruff}]\n", "    hooks: [{id: ruff-check}]\n", id="flow"),
+        pytest.param(
+            "    hooks:\n      - id: 'ruff'  # lint\n",
+            "    hooks:\n      - id: 'ruff-check'  # lint\n",
+            id="quoted-with-a-comment",
+        ),
+    ],
+)
+def test_the_rename_finds_the_hook_however_it_is_written(written, renamed):
+    merged, _ = bump_over_the_rename(pre_commit_config(RUFF + written))
+    assert merged == pre_commit_config(RUFF + renamed)
+
+
+def test_the_rename_finds_an_entry_whose_repo_key_is_not_first():
+    def config(hook: str) -> str:
+        return pre_commit_config(
+            entry(LOCAL, "ruff"),
+            f"  - hooks:\n      - id: {hook}\n    repo: {RUFF.split()[-1]}\n",
+        )
+
+    merged, _ = bump_over_the_rename(config("ruff"))
+    assert merged == config("ruff-check")
+
+
+def test_the_rename_and_a_rev_bump_in_the_same_range_both_apply():
+    def config(rev: str, hook: str) -> str:
+        return pre_commit_config(RUFF + f"    rev: {rev}\n    hooks:\n" + hooks(hook))
+
+    merged, pins = sync.bump_template_pins(
+        config("v0.17.8", "ruff-check"), config("v0.17.8", "ruff"), config("v0.18.0", "ruff-check")
+    )
+    assert merged == config("v0.18.0", "ruff-check")
+    assert [pin[3] for pin in pins] == ["v0.18.0"]
+
+
 # ── resolve_pin_conflicts ───────────────────────────────────────────────────
 
 
 def hunk(ours: str, theirs: str) -> str:
     return f"<<<<<<< before updating\n{ours}=======\n{theirs}>>>>>>> after updating\n"
-
-
-RUFF = "  - repo: https://github.com/astral-sh/ruff-pre-commit\n"
 
 
 def test_pre_commit_rev_resolves_with_the_repo_line_above_the_hunk():

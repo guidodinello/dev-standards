@@ -124,6 +124,10 @@ def preflight_gh_auth() -> None:
         sys.exit(1)
 
 
+# The files ruff takes its configuration from, the one that wins first.
+RUFF_CONFIG_FILES = (".ruff.toml", "ruff.toml", "pyproject.toml")
+
+
 # ── detection ────────────────────────────────────────────────────────────
 
 
@@ -211,6 +215,37 @@ def detect_docs(repo_root: Path) -> bool:
     return (repo_root / "docs").is_dir()
 
 
+def _table(table: dict, key: str) -> dict:
+    """The sub-table `key`, or an empty one when it's absent or not a table."""
+    value = table.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def warn_about_ruff_select(repo_root: Path) -> None:
+    """Warn when the config ruff reads sets `lint.select` or the old top-level `select`
+    (without `ALL`): it replaces ruff's defaults (about 400 rules since 0.16). A warning
+    only: a file that can't be read or parsed is reported and never stops the run."""
+    for name in RUFF_CONFIG_FILES:
+        try:
+            with (repo_root / name).open("rb") as f:
+                config = tomllib.load(f)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            log_warn(f"Couldn't check {name} for `select`: {e}")
+            return
+        if name == "pyproject.toml":
+            config = _table(_table(config, "tool"), "ruff")
+        select = _table(config, "lint").get("select", config.get("select"))
+        # `ALL` includes every default, so nothing is lost.
+        if select is not None and not (isinstance(select, list) and "ALL" in select):
+            log_warn(
+                f"`select` in {name} replaces ruff's default checks. "
+                "Use `extend-select` to add to them."
+            )
+        return
+
+
 def detect_answers(
     repo_root: Path,
     *,
@@ -268,7 +303,11 @@ def render(
     # `copier update` must work from any machine, so point it at the remote.
     answers_path = out_root / ANSWERS_FILE
     files[answers_path] = re.sub(
-        r"^_src_path: .*$", f"_src_path: {src_url}", files[answers_path], count=1, flags=re.M
+        r"^_src_path: .*$",
+        f"_src_path: {src_url}",
+        files[answers_path],
+        count=1,
+        flags=re.MULTILINE,
     )
     return files
 
@@ -495,10 +534,10 @@ def has_aggregate_ci_job(workflow_text: str | None) -> bool:
     if not workflow_text:
         return False
     for block in re.split(r"\n(?=  [\w-]+:\n)", workflow_text):
-        if re.search(r"^    name:\s*[\"']?CI[\"']?\s*$", block, re.M):
+        if re.search(r"^    name:\s*[\"']?CI[\"']?\s*$", block, re.MULTILINE):
             return bool(
-                re.search(r"^    needs:", block, re.M)
-                and re.search(r"^    if:\s*always\(\)", block, re.M)
+                re.search(r"^    needs:", block, re.MULTILINE)
+                and re.search(r"^    if:\s*always\(\)", block, re.MULTILINE)
             )
     return False
 
@@ -514,10 +553,12 @@ def checks_snippet(
     if aggregate and not ci_runs:
         return (
             [{"context": c} for c in sorted({c["name"] for c in check_runs})],
-            "Aggregate `CI` job found in .github/workflows/ci.yml, but this commit has no "
-            "`CI` check-run: its run is still going or was cancelled before the aggregate "
-            "job ran (it waits on every job it needs). Re-run --checks once CI has finished "
-            "on the branch, or point --branch at one whose tip has a green `CI`.",
+            (
+                "Aggregate `CI` job found in .github/workflows/ci.yml, but this commit has no "
+                "`CI` check-run: its run is still going or was cancelled before the aggregate "
+                "job ran (it waits on every job it needs). Re-run --checks once CI has finished "
+                "on the branch, or point --branch at one whose tip has a green `CI`."
+            ),
         )
     if aggregate:
         app_id = (ci_runs[0].get("app") or {}).get("id")
@@ -525,15 +566,19 @@ def checks_snippet(
             return [{"context": "CI", "integration_id": app_id}], None
         return (
             [{"context": c} for c in sorted({c["name"] for c in check_runs})],
-            f"Aggregate CI job found, but its check-run came from app {app_id!r}, "
-            f"not GitHub Actions ({ACTIONS_APP_ID}) — not pinning it; check by hand.",
+            (
+                f"Aggregate CI job found, but its check-run came from app {app_id!r}, "
+                f"not GitHub Actions ({ACTIONS_APP_ID}) — not pinning it; check by hand."
+            ),
         )
     return (
         [{"context": c} for c in sorted({c["name"] for c in check_runs})],
-        "No aggregate `CI` job in .github/workflows/ci.yml — listing per-job contexts. "
-        "Adopt the aggregate job from dev-standards' CI template "
-        "(templates/copier/.github/workflows/ci.yml.jinja), then re-run --checks "
-        "to require the single pinned `CI` context instead.",
+        (
+            "No aggregate `CI` job in .github/workflows/ci.yml — listing per-job contexts. "
+            "Adopt the aggregate job from dev-standards' CI template "
+            "(templates/copier/.github/workflows/ci.yml.jinja), then re-run --checks "
+            "to require the single pinned `CI` context instead."
+        ),
     )
 
 
@@ -674,6 +719,7 @@ def run_bootstrap_mode(args: argparse.Namespace) -> int:
         f"{'locked' if locked else 'unlocked'}, tests {'present' if include_tests else 'absent'}, "
         f"docs/ {'present' if docs_present else 'absent'}"
     )
+    warn_about_ruff_select(repo_root)
     answers = {
         "python_version": version,
         "dev_style": dev_style,

@@ -54,6 +54,9 @@ record a template commit the remote doesn't have); a dry run only warns. It also
 when the checkout is behind the remote, or when it can't tell because `git ls-remote`
 failed (it can't prompt either: see "git can't prompt" under § Syncing template changes).
 `--render-to` renders whatever is checked out.
+It warns, without changing anything, when the project's ruff config sets a `select`
+without `ALL`:
+that replaces ruff's default checks, and `extend-select` adds to them.
 A `gh` or `git` call that gets stuck is ended after 60 s: before the first write it stops
 the run with nothing written, and `--checks` stops the same way instead of guessing. In
 the follow-up checklist, which runs after the writes, it is reported, the rest of the
@@ -97,8 +100,10 @@ When the repo's Dependabot and the template both bumped the same pin, the confli
 resolved to the newer version, but only when the two sides differ in nothing but pins (a
 pre-commit `rev`, or a SHA-pinned `uses:` with its `# vX` comment). When the template
 changed nothing but pins in a conflicted file since the repo's last sync, the file is the
-repo's own with those pins bumped, however Copier's merge aligned it. Anything else stays
-a conflict. Each repo also lists the template files it doesn't have (except
+repo's own with those pins bumped, however Copier's merge aligned it. The template's
+rename of the `ruff` hook to `ruff-check` counts with the pins, for the hook in the repo's
+`astral-sh/ruff-pre-commit` entry only. Anything else stays a conflict. Each repo also
+lists the template files it doesn't have (except
 `_skip_if_exists` ones like `CHANGELOG.md`): Copier reads a missing file as deleted on
 purpose and never adds it back, so a file lost at adoption stays lost unless reported. Without `--apply` it is a dry run: it reads `github-standard.json`, clones,
 and deletes the clones; it never creates a branch, pushes or opens a PR.
