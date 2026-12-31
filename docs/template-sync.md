@@ -104,8 +104,14 @@ not built yet (decision 2).
    `ruff-check` counts as part of a pin-only change: many repos had renamed it by
    hand, and Copier's merge listed the hook twice in those that had also reordered
    or reindented it. A repo keeps its own file; one still on `ruff` gets the new id in
-   a normal PR, without auto-merge. It stays a conflict unless the repo then has
-   exactly one `ruff-check` hook.
+   a normal PR, without auto-merge. Only the hook in the repo's
+   `astral-sh/ruff-pre-commit` entry is renamed or counted: a hook under any other
+   `repo` stays as it is, so a repo with its own local `ruff-check` ends with that one
+   besides the official one. Like the rest of this level, it runs only on a file
+   Copier left conflicted, and only when the official entry holds exactly one of
+   `ruff` and `ruff-check`. Otherwise the file is left to Copier's merge and the hunk
+   rule, which can end as a conflict or clean (an official entry that already lists
+   both ids can end with `ruff-check` twice).
 2. **Onboarding existing repos.** Decided (2026-11-25). Write `.copier-answers.yml` from `init.py`'s
    detection. Set `_commit` to the dev-standards commit whose render differs
    least from the repo's current files. Commit only that file, then run a normal

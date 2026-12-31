@@ -446,6 +446,11 @@ def run_on(tmp_path, monkeypatch, capsys):
         pytest.param({"ruff.toml": 'select = ["E"]\n'}, "ruff.toml", id="ruff-toml-top-level"),
         pytest.param({".ruff.toml": '[lint]\nselect = ["E"]\n'}, ".ruff.toml", id="dot-ruff-toml"),
         pytest.param({"ruff.toml": "[lint]\nselect = []\n"}, "ruff.toml", id="empty-select"),
+        pytest.param(  # ruff takes lint.select over the top-level one
+            {"ruff.toml": 'select = ["ALL"]\n[lint]\nselect = ["E"]\n'},
+            "ruff.toml",
+            id="lint-select-wins",
+        ),
     ],
 )
 def test_a_ruff_select_is_warned_about(run_on, files, named):
@@ -471,6 +476,7 @@ def test_a_ruff_select_is_warned_about(run_on, files, named):
             id="dot-ruff-toml-hides-ruff-toml",
         ),
         pytest.param({"pyproject.toml": "[tool]\nruff = 1\n"}, id="ruff-is-not-a-table"),
+        pytest.param({"ruff.toml": '[lint]\nselect = ["ALL"]\n'}, id="all-loses-nothing"),
     ],
 )
 def test_no_select_warning_when_ruff_reads_none(run_on, files):

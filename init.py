@@ -222,9 +222,9 @@ def _table(table: dict, key: str) -> dict:
 
 
 def warn_about_ruff_select(repo_root: Path) -> None:
-    """Warn when the config ruff reads sets `lint.select` or the old top-level `select`:
-    either replaces ruff's defaults (about 400 rules since 0.16). A warning only: a
-    file that can't be read or parsed is reported and never stops the run."""
+    """Warn when the config ruff reads sets `lint.select` or the old top-level `select`
+    (without `ALL`): it replaces ruff's defaults (about 400 rules since 0.16). A warning
+    only: a file that can't be read or parsed is reported and never stops the run."""
     for name in RUFF_CONFIG_FILES:
         try:
             with (repo_root / name).open("rb") as f:
@@ -236,7 +236,9 @@ def warn_about_ruff_select(repo_root: Path) -> None:
             return
         if name == "pyproject.toml":
             config = _table(_table(config, "tool"), "ruff")
-        if "select" in config or "select" in _table(config, "lint"):
+        select = _table(config, "lint").get("select", config.get("select"))
+        # `ALL` includes every default, so nothing is lost.
+        if select is not None and not (isinstance(select, list) and "ALL" in select):
             log_warn(
                 f"`select` in {name} replaces ruff's default checks. "
                 "Use `extend-select` to add to them."

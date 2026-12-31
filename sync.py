@@ -29,8 +29,9 @@ version, but only when the two sides differ in nothing but pins (a pre-commit
 `rev`, or a SHA-pinned `uses:` with its `# vX` comment). First, when the template
 changed nothing but pins in a conflicted file, the file is the repo's own with
 those pins bumped (`bump_template_pins`). The template's rename of the `ruff` hook to
-`ruff-check` is applied the same way, since many repos renamed it by hand first.
-Anything else, or a version it can't compare, stays a conflict.
+`ruff-check` is applied the same way, to the hook of the astral-sh/ruff-pre-commit entry
+only, since many repos renamed it by hand first. Anything else, or a version it can't
+compare, stays a conflict.
 
 --apply skips `unchanged` and "answers only" repos (no PR for a `_commit` that
 moved without changing any file), turns on auto-merge for a pin-bumps-only sync,
@@ -91,9 +92,10 @@ CONFLICT_MID = "======="
 CONFLICT_END = ">>>>>>> after updating"
 
 _SHA = re.compile(r"[0-9a-f]{40}")
-# A whole `- id:` line (a comment may follow) of the hook ruff renamed to `ruff-check`.
+# The template's line for the hook ruff renamed to `ruff-check`. Templates are Jinja
+# source, so they're matched as text; a repo's file is read as YAML.
 _OLD_RUFF_HOOK = re.compile(r"^([ \t]*- id: )ruff(?=[ \t]*(?:#.*)?$)", re.MULTILINE)
-_NEW_RUFF_HOOK = re.compile(r"^[ \t]*- id: ruff-check(?=[ \t]*(?:#.*)?$)", re.MULTILINE)
+_RUFF_HOOKS_REPO = "https://github.com/astral-sh/ruff-pre-commit"
 
 
 class Status(Enum):
@@ -209,18 +211,52 @@ def _all_pins(text: str, pattern: re.Pattern) -> dict[str, set[str]]:
     return pins
 
 
+def _child(node: yaml.Node | None, key: str) -> yaml.Node | None:
+    if not isinstance(node, yaml.MappingNode):
+        return None
+    return next((value for name, value in node.value if name.value == key), None)
+
+
+def _items(node: yaml.Node | None) -> list[yaml.Node]:
+    return node.value if isinstance(node, yaml.SequenceNode) else []
+
+
+def _rename_in_ruff_entry(config: str) -> str | None:
+    """`config` with the `ruff` hook of its astral-sh/ruff-pre-commit entry renamed to
+    `ruff-check`; hooks under any other `repo` are neither counted nor changed. None
+    unless the official entries hold exactly one of the two ids between them, or when
+    the file isn't YAML. Only the id's own characters change."""
+    try:
+        root = yaml.compose(config, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return None
+    ids = [
+        hook_id
+        for entry in _items(_child(root, "repos"))
+        if getattr(_child(entry, "repo"), "value", None) == _RUFF_HOOKS_REPO
+        for hook in _items(_child(entry, "hooks"))
+        if (hook_id := _child(hook, "id")) is not None and hook_id.value in ("ruff", "ruff-check")
+    ]
+    if len(ids) != 1:
+        return None
+    if ids[0].value == "ruff-check":
+        return config
+    start, end = ids[0].start_mark.index, ids[0].end_mark.index
+    return config[:start] + config[start:end].replace("ruff", "ruff-check") + config[end:]
+
+
 def _rename_ruff_hook(
     repo_text: str, old_template: str, new_template: str
 ) -> tuple[str, str] | None:
     """(repo_text, old_template) with the `ruff` to `ruff-check` hook rename applied,
     when the template made it between the two commits; unchanged when it didn't. None
-    (keep Copier's merge) unless the repo then has exactly one `ruff-check` hook."""
+    when it did and _rename_in_ruff_entry can't apply it to the repo's file."""
     if not _OLD_RUFF_HOOK.search(old_template) or _OLD_RUFF_HOOK.search(new_template):
         return repo_text, old_template
-    repo_text = _OLD_RUFF_HOOK.sub(r"\1ruff-check", repo_text)
-    if len(_NEW_RUFF_HOOK.findall(repo_text)) != 1:
+    renamed = _rename_in_ruff_entry(repo_text)
+    if renamed is None:
         return None
-    return repo_text, _OLD_RUFF_HOOK.sub(r"\1ruff-check", old_template)
+    return renamed, _OLD_RUFF_HOOK.sub(r"\1ruff-check", old_template)
 
 
 def bump_template_pins(
@@ -236,8 +272,9 @@ def bump_template_pins(
     pin-only, the exact merge is the repo's file plus those pins, so take that.
     Only the names the template bumped move, each to the newer version. Fails closed
     (None): a template change beyond pins, a name pinned at two versions in the
-    template or the repo, or a version it can't compare. A name the repo no longer
-    pins is skipped."""
+    template or the repo, a version it can't compare, or a hook rename it can't apply
+    to the repo's file (_rename_ruff_hook). A name the repo no longer pins is
+    skipped."""
     renamed = _rename_ruff_hook(repo_text, old_template, new_template)
     if renamed is None:
         return None
